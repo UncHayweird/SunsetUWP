@@ -34,7 +34,6 @@ invisibleframes
 ironfurnaces_foundry
 kotost_aura
 learnordie
-living_hands
 map_preview
 mcaccel
 minelights
@@ -54,7 +53,6 @@ storagedrawers
 things
 tokimistoolshed
 toocheap
-trailgrid_maps
 trinkets
 universal_viewer
 universalbonemeal
