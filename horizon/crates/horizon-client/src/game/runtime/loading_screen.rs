@@ -94,6 +94,11 @@ impl Loading {
     /// waiting to open: the world renderer would wait for them on the main thread, and the
     /// title keeps answering meanwhile.
     pub(super) fn ready_for_handoff(&self) -> bool {
+        // Unofficial Xbox port: after a loss that restarts or shows the failure, the world
+        // renderer would only fail on the lost device and end the run (`sunset_loss`).
+        if sunset_loss::holds() {
+            return false;
+        }
         if self.menu.pending.is_some() {
             return true;
         }
@@ -328,12 +333,29 @@ impl Loading {
             self.settings.file.double("panoramaScrollSpeed") as f32,
         );
         if let Some(renderer) = &mut self.renderer {
+            let lost_before = renderer.device_lost();
             match renderer.render(&frame) {
                 Ok(true) if self.gui.is_some() && self.menu.pending.is_none() => {
+                    sunset_loss::presented();
                     self.title_drawn = true;
                 }
-                Ok(_) => {}
-                Err(e) => log::warn!("Horizon: loading screen frame failed: {e}"),
+                Ok(drawn) => {
+                    if drawn {
+                        sunset_loss::presented();
+                    }
+                }
+                Err(e) => {
+                    // Unofficial Xbox port: a loss here restarts into safe graphics
+                    // (`sunset_loss`); the frames after it fail quietly.
+                    if renderer.device_lost() {
+                        if !lost_before {
+                            log::warn!("Horizon: loading screen frame failed: {e}");
+                        }
+                        sunset_loss::lost(&e.to_string());
+                    } else {
+                        log::warn!("Horizon: loading screen frame failed: {e}");
+                    }
+                }
             }
         }
         if !self.shown {
@@ -644,5 +666,56 @@ mod tests {
         );
         assert!(unclean_start_recovery(&mut settings));
         assert!(!settings.horizon.msaa4x);
+    }
+}
+
+/// Unofficial Xbox port (docs/xbox/UPSTREAM-CHANGES.md in the port repository): a graphics
+/// device lost while the loading screen shows goes to `sunset_safe_graphics` as
+/// `Stage::Loading`, once per run, with the frames this screen presented. A restart or the
+/// failure message holds the handoff ([`holds`]); `Recover` leaves the screen as it was.
+mod sunset_loss {
+    use horizon_client::sunset_safe_graphics::{self as safe_graphics, Action, Stage};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    static PRESENTED: AtomicU64 = AtomicU64::new(0);
+    static FIRST: Mutex<Option<Instant>> = Mutex::new(None);
+    static DECIDED: Mutex<Option<Action>> = Mutex::new(None);
+
+    pub(super) fn presented() {
+        PRESENTED.fetch_add(1, Ordering::Relaxed);
+        let mut first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+        first.get_or_insert_with(Instant::now);
+    }
+
+    pub(super) fn lost(reason: &str) {
+        let mut decided = DECIDED.lock().unwrap_or_else(|e| e.into_inner());
+        if decided.is_some() {
+            return;
+        }
+        let since_first = FIRST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|first| first.elapsed())
+            .unwrap_or_default();
+        let presented = PRESENTED.load(Ordering::Relaxed);
+        let action =
+            safe_graphics::on_device_lost(Stage::Loading, presented, Some(since_first), reason);
+        match action {
+            Action::Restarting if safe_graphics::restart_pending() => {}
+            Action::Restarting => safe_graphics::show_message(safe_graphics::REFUSED_TEXT),
+            Action::ShowFailure => safe_graphics::show_message(safe_graphics::FAILURE_TEXT),
+            Action::Recover => {}
+        }
+        *decided = Some(action);
+    }
+
+    /// Whether a loss this run answered a restart or the failure message.
+    pub(super) fn holds() -> bool {
+        matches!(
+            *DECIDED.lock().unwrap_or_else(|e| e.into_inner()),
+            Some(Action::Restarting | Action::ShowFailure)
+        )
     }
 }
