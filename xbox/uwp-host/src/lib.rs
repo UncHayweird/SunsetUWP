@@ -79,6 +79,9 @@ const ENDED: &str = "ended";
 /// The last run's output, kept when it stopped while it was running.
 const CRASHED_OUTPUT: &str = "output-crashed.txt";
 
+/// The output of the last run that restarted the app itself.
+const RESTARTED_OUTPUT: &str = "output-before-restart.txt";
+
 /// The signed-in account's session for one game run, in LocalState: written by the launcher's
 /// PLAY (`sunset_launcher::account::SESSION_FILE`, the same name) just before the restart.
 const SESSION_FILE: &str = "session.json";
@@ -357,7 +360,14 @@ fn keep_stopped_output(folders: &Folders) -> Option<String> {
                 ),
             });
         }
-        RESTARTING => "it restarted the app",
+        // Kept so a run that restarts on purpose (PLAY, START FRESH TEST, the first start's
+        // end) can still be read: output.txt now starts over.
+        RESTARTING => {
+            match std::fs::copy(folders.output(), folders.local_state.join(RESTARTED_OUTPUT)) {
+                Ok(_) => "it restarted the app (its output is kept as output-before-restart.txt)",
+                Err(_) => "it restarted the app",
+            }
+        }
         SUSPENDED => "it was suspended (Home, another app, or a restart) and not resumed",
         ENDED => "it ended by itself",
         other => return Some(format!("The last run left an unknown state: {other:?}.")),
