@@ -12,6 +12,13 @@
 # A third (xbox-dxc.yml) builds dxcompiler.dll from Microsoft's open-source code, or takes it from
 # the cache; the package carries it beside the exe, with its licence and notices.
 name: xbox-horizon
+# A mod request's build (.github/workflows/mod-request.yml) is named after its issue, so the
+# request finds its run; other runs keep GitHub's usual title.
+run-name: >-
+  ${{ inputs.request && format('Mod request #{0}', inputs.request) ||
+  github.event_name == 'push' && github.event.head_commit.message ||
+  github.event_name == 'pull_request' && github.event.pull_request.title ||
+  github.workflow }}
 
 on:
   push:
@@ -70,12 +77,23 @@ on:
         type: boolean
         required: false
         default: false
+      # Set by mod-request.yml (docs/xbox/MOD-INSTALL.md): the request's issue number. The
+      # `notify` job then answers it, and records the requested mod (the last of native_mods)
+      # in xbox/mod-builds.txt once it compiled in. Leave it empty by hand.
+      request:
+        description: 'Mod request issue number (set by mod-request.yml; leave empty)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
 
+# Mod requests have a group of their own, so a push doesn't cancel one. A newer request cancels
+# an older one still building: mod-request.yml gives the newer build every open request of the
+# owner's as well as xbox/mod-builds.txt, so it carries the older request's mod, and its
+# `notify` answers that request too. The cancelled run's `notify` leaves its request open.
 concurrency:
-  group: xbox-horizon-${{ github.ref }}
+  group: xbox-horizon-${{ github.ref }}-${{ inputs.request && 'request' || 'plain' }}
   cancel-in-progress: true
 
 env:
@@ -100,6 +118,11 @@ jobs:
     needs: dxc
     runs-on: windows-latest
     timeout-minutes: 340
+    # For `notify`: which mods "Choose native mods" compiled in and left out, and its summary.
+    outputs:
+      built: ${{ steps.native.outputs.built }}
+      left_out: ${{ steps.native.outputs.left_out }}
+      summary: ${{ steps.native.outputs.summary }}
     defaults:
       run:
         shell: pwsh
@@ -119,6 +142,11 @@ jobs:
           if ("$env:NATIVE_MODS".Trim() -or (Test-Path xbox/native-mods.txt)) {
             throw "A release is built without native mods: leave 'Native mods to build in' empty (and xbox/native-mods.txt out)."
           }
+
+      - name: A release isn't a mod request
+        if: ${{ inputs.release && inputs.request }}
+        run: |
+          throw "A release isn't built for a mod request: leave 'Mod request issue number' empty."
 
       - name: A release has no Java yet
         if: ${{ inputs.release && inputs.java }}
@@ -184,6 +212,8 @@ jobs:
         id: native
         env:
           NATIVE_MODS: ${{ inputs.native_mods }}
+          # A mod request's build names the mods it was requested for, for the launcher's offer.
+          MOD_REQUEST: ${{ inputs.request }}
           SUNSET_CHECK_FEATURES: audio,controllers
         run: |
           if ((-not $env:NATIVE_MODS) -and -not (Test-Path xbox/native-mods.txt)) {
@@ -465,3 +495,141 @@ jobs:
           name: horizon-prepare-${{ github.run_number }}
           path: prepare-dist/
           retention-days: 14
+
+  # A mod request's answer (docs/xbox/MOD-INSTALL.md), also after a failed or cancelled build.
+  # This request's mod is the last id of native_mods; the owner's other open requests whose mod
+  # is in native_mods were carried too (mod-request.yml) and are answered as well. Compiled in:
+  # the mod is appended to xbox/mod-builds.txt on main (outside every build's push paths, pushed
+  # with this run's token, which starts no build) and its request closed with how to install the
+  # build. Left out: the reason, and nothing is committed. Cancelled or failed: the requests stay
+  # open, so the next request's build carries them.
+  notify:
+    name: Answer the mod request
+    needs: horizon
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.request }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          sparse-checkout: |
+            xbox/mod-builds.txt
+            .github/scripts/mod-request-id.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Answer the request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          RESULT: ${{ needs.horizon.result }}
+          BUILT: ${{ needs.horizon.outputs.built }}
+          LEFT_OUT: ${{ needs.horizon.outputs.left_out }}
+          SUMMARY: ${{ needs.horizon.outputs.summary }}
+          NATIVE_MODS: ${{ inputs.native_mods }}
+          REQUEST: ${{ inputs.request }}
+          BUILD: ${{ github.run_number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUEST" =~ ^[0-9]+$ ]] || { echo "::error::'$REQUEST' isn't an issue number"; exit 1; }
+          id="${NATIVE_MODS##*,}"
+          id="${id//[[:space:]]/}"
+          [[ "$id" =~ ^[a-z0-9_]{1,64}$ ]] || { echo "::error::the last native mod isn't a registry id"; exit 1; }
+          file=xbox/mod-builds.txt
+          has() { tr ', ' '\n\n' <<<"$1" | grep -qxF -- "$2"; }
+          listed() { [[ -f "$file" ]] && sed 's/#.*//' "$file" | tr ', \t' '\n\n\n' | grep -qxF -- "$1"; }
+          reply() { gh issue comment "$1" --repo "$GITHUB_REPOSITORY" --body-file reply.md; }
+          close() { gh issue close "$1" --repo "$GITHUB_REPOSITORY" --reason "$2"; }
+
+          # The requests this build answers: this one, then the owner's other open requests whose
+          # mod it carries (not yet in xbox/mod-builds.txt), each id checked by the same rule.
+          nums=("$REQUEST")
+          mods=("$id")
+          while read -r n; do
+            [[ "$n" =~ ^[0-9]+$ && "$n" != "$REQUEST" ]] || continue
+            other=$(gh api "repos/$GITHUB_REPOSITORY/issues/$n" --jq .body | bash .github/scripts/mod-request-id.sh || true)
+            [[ -n "$other" ]] && has "$NATIVE_MODS" "$other" && ! listed "$other" || continue
+            nums+=("$n")
+            mods+=("$other")
+          done < <(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?labels=mod-install&state=open&creator=$OWNER&per_page=100" \
+            --jq '.[] | select(.pull_request == null and .author_association == "OWNER") | .number' || true)
+
+          # Mods of the list that didn't fit this time: installing the build takes them away.
+          others=$(tr ',' '\n' <<<"$LEFT_OUT" | awk 'NF' | grep -vxF -f <(printf '%s\n' "${mods[@]}") | paste -sd, - || true)
+          also() {
+            [[ -z "$others" ]] && return 0
+            printf '%s\n' "" "Also left out this time, though listed in xbox/mod-builds.txt: ${others//,/, }. This build doesn't have them; the run page says why." >> reply.md
+          }
+
+          # Every requested mod that compiled in goes into xbox/mod-builds.txt, in one commit.
+          recorded=yes
+          if [[ "$RESULT" == "success" ]]; then
+            new=()
+            for i in "${!nums[@]}"; do
+              m=${mods[$i]}
+              if has "$BUILT" "$m" && ! listed "$m"; then
+                [[ -z "$(tail -c1 "$file" 2>/dev/null)" ]] || echo >> "$file"
+                echo "$m  # #${nums[$i]} build $BUILD" >> "$file"
+                new+=("#${nums[$i]}: $m")
+              fi
+            done
+            if (( ${#new[@]} )); then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git add "$file"
+              what=$(printf '%s\n' "${new[@]}" | paste -sd, - | sed 's/,/, /g')
+              git commit -q -m "Mod request $what [skip ci]"
+              recorded=no
+              for _ in 1 2 3; do
+                if git push -q origin HEAD:main; then recorded=yes; break; fi
+                git pull -q --rebase origin main || { git rebase --abort || true; break; }
+              done
+            fi
+          fi
+
+          for i in "${!nums[@]}"; do
+            n=${nums[$i]}
+            m=${mods[$i]}
+            if [[ "$RESULT" == "success" ]] && has "$BUILT" "$m"; then
+              printf '%s\n' \
+                "Built in: \`$m\` (build $BUILD)." "" \
+                "1. Open $RUN_URL and download the artifact **horizon-port-$BUILD**, then unzip it." \
+                "2. In the Device Portal, under Apps, install \`HorizonPort_0.2.$BUILD.0_x64.appx\` as an update, with \`Dependencies/x64/Microsoft.VCLibs.x64.14.00.appx\`. Don't uninstall first: that deletes your worlds." \
+                "3. Start Sunset and say YES to the new instance with the mod on." > reply.md
+              also
+              if [[ "$recorded" != yes ]]; then
+                printf '%s\n' "" "Note: \`$m\` couldn't be added to xbox/mod-builds.txt (the push failed). Add it by hand, or the next request's build leaves it out." >> reply.md
+              fi
+              reply "$n"
+              close "$n" completed
+            elif has "$LEFT_OUT" "$m"; then
+              why=$(grep -m1 -F -- "- left out: **$m**:" <<<"$SUMMARY" || true)
+              # The reasons are worded for Horizon's own tools; a request says it plainly.
+              why="${why//Horizon\'s registry/the mod registry}"
+              why="${why//this build\'s Horizon/this Sunset build}"
+              why="${why//Horizon\'s source/the game\'s source}"
+              why="${why//Horizon\'s/the game\'s}"
+              why="${why//Horizon/the game}"
+              printf '%s\n' "\`$m\` couldn't be built in, so nothing changed:" "" "${why:-- left out: **$m** (the run page says why)}" "" "Run: $RUN_URL" > reply.md
+              also
+              reply "$n"
+              close "$n" "not planned"
+            elif [[ "$RESULT" == "cancelled" ]]; then
+              # Only this run's own request: the others were told by their own builds.
+              [[ "$n" == "$REQUEST" ]] || continue
+              printf '%s\n' "This build was cancelled: $RUN_URL" "" \
+                "If a newer request started a build, that build carries \`$m\` too and answers here. Otherwise this request stays open and the next request's build carries it; close it to drop it." > reply.md
+              reply "$n"
+            elif [[ "$RESULT" == "success" ]]; then
+              printf '%s\n' "The build finished but didn't report \`$m\` as compiled in or left out, so nothing was recorded: $RUN_URL" > reply.md
+              reply "$n"
+            else
+              printf '%s\n' "The build failed ($RESULT) before it could say whether \`$m\` fits. Nothing changed. Run: $RUN_URL" "" \
+                "This request stays open, so the next request's build carries it; close it to drop it." > reply.md
+              reply "$n"
+            fi
+          done

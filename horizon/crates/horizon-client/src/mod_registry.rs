@@ -119,6 +119,41 @@ pub fn listings(index: &Index, home: &Path) -> Vec<Listing> {
     out
 }
 
+/// Sunset (Xbox port): the registry's native mods for this Minecraft version, most downloaded
+/// first, each with whether it is built in (`built`, their ids): what the port's CI build can
+/// try to compile in (the version `index.installable` picks, not taken down).
+pub fn native_listings(index: &Index, built: &[String]) -> Vec<(Listing, bool)> {
+    let mut out: Vec<(Listing, bool)> = index
+        .projects
+        .iter()
+        .filter(|p| p.kind == Kind::NativeMod)
+        .filter_map(|p| {
+            let v = index
+                .installable(p, GAME)
+                .filter(|v| index.revoked(&p.id, &v.file.sha256).is_none())?;
+            let listing = Listing {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                summary: p.summary.clone(),
+                description: p.description.clone(),
+                authors: p.authors.clone(),
+                license: p.license.clone(),
+                categories: p.categories.clone(),
+                tags: p.tags.clone(),
+                version: v.version.clone(),
+                published: v.published.clone(),
+                changelog: v.changelog.clone(),
+                downloads: p.downloads,
+                page: format!("{SITE}/{}", p.id),
+                installed: None,
+            };
+            Some((listing, built.contains(&p.id)))
+        })
+        .collect();
+    out.sort_by(|(a, _), (b, _)| b.downloads.cmp(&a.downloads).then(a.name.cmp(&b.name)));
+    out
+}
+
 /// What [`install`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Done {

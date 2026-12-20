@@ -24,6 +24,13 @@ launcher's BROWSE tab installs them on the console.
 To keep the same mods in every build, put their ids in `xbox/native-mods.txt` (one per line,
 `#` starts a comment) instead of typing them each time. A run's typed ids add to the file's.
 
+The quicker way, for the owner: press **INSTALL** on a native mod in the launcher's BROWSE tab
+and scan the QR code ([MOD-INSTALL.md](MOD-INSTALL.md)). That request starts a build with the
+mods in `xbox/mod-builds.txt` plus the new one, and adds the new one to that file once it
+compiled in. `xbox/mod-builds.txt` is only that list: builds don't read it (they read
+`xbox/native-mods.txt`), so push builds and releases stay without mods. To build by hand with
+the same mods, type that file's ids in **Native mods to build in**.
+
 ## Your own fork
 
 1. On GitHub, tap **Fork** on `UncHayweird/SunsetUWP`.

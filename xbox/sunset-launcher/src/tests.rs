@@ -412,3 +412,181 @@ fn files_that_fail_the_check_are_not_put_in_place() {
     assert!(first_start::put_in_place(&staging, &target, &unreadable).is_err());
     assert!(first_start::needed(&target));
 }
+
+fn ids(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn the_first_start_offers_only_the_requested_mods_and_records_the_rest() {
+    use crate::instances::{OFFERED, pending_offers};
+    let state = tempfile::tempdir().unwrap();
+    assert_eq!(pending_offers(state.path(), &ids(&["a", "b", "c"]), &ids(&["c"])), ["c"]);
+    let text = fs::read_to_string(state.path().join(OFFERED)).unwrap();
+    let lines: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(lines, ["a", "b"]);
+    // Still unanswered at the next start.
+    assert_eq!(pending_offers(state.path(), &ids(&["a", "b", "c"]), &[]), ["c"]);
+}
+
+#[test]
+fn a_build_without_built_in_mods_keeps_no_record() {
+    use crate::instances::{OFFERED, pending_offers};
+    let state = tempfile::tempdir().unwrap();
+    assert!(pending_offers(state.path(), &[], &[]).is_empty());
+    assert!(!state.path().join(OFFERED).exists());
+    // A record with no ids counts as none: the next build's listed mods aren't all new.
+    fs::write(state.path().join(OFFERED), "# offered\n").unwrap();
+    assert!(pending_offers(state.path(), &ids(&["a", "b"]), &[]).is_empty());
+}
+
+#[test]
+fn a_newly_built_in_mod_is_offered_until_marked() {
+    use crate::instances::{OFFERED, mark_offered, pending_offers};
+    let state = tempfile::tempdir().unwrap();
+    fs::write(state.path().join(OFFERED), "# offered\n\na  # build 60\n").unwrap();
+    assert_eq!(pending_offers(state.path(), &ids(&["a", "b"]), &[]), ["b"]);
+    mark_offered(state.path(), "b").unwrap();
+    assert!(pending_offers(state.path(), &ids(&["a", "b"]), &[]).is_empty());
+}
+
+#[test]
+fn marking_an_offer_twice_writes_it_once() {
+    use crate::instances::{OFFERED, mark_offered};
+    let state = tempfile::tempdir().unwrap();
+    mark_offered(state.path(), "b").unwrap();
+    mark_offered(state.path(), "b").unwrap();
+    assert_eq!(fs::read_to_string(state.path().join(OFFERED)).unwrap(), "b\n");
+}
+
+#[test]
+fn an_instance_made_for_a_mod_has_it_on_and_the_other_built_in_mods_off() {
+    use crate::instances::{self, MAIN};
+    let state = tempfile::tempdir().unwrap();
+    let main = state.path().join("game");
+    fs::create_dir_all(&main).unwrap();
+    fs::write(main.join("options.txt"), "guiScale:4\n").unwrap();
+    let built = ids(&["carryon", "appleskin_hzn", "bridgingmod", "trinkets"]);
+    let keep = ids(&["trinkets"]);
+    let name =
+        instances::create_with_mod(state.path(), &main, "carryon", "Carry On", &built, &keep)
+            .unwrap();
+    assert_eq!(name, "Carry On");
+    let dir = state.path().join("instances").join("Carry On");
+    assert_eq!(fs::read_to_string(dir.join("options.txt")).unwrap(), "guiScale:4\n");
+    let list = ModList::load(&dir);
+    assert_eq!(list.enabled.into_iter().collect::<Vec<_>>(), ["carryon"]);
+    assert_eq!(list.disabled.into_iter().collect::<Vec<_>>(), ["appleskin_hzn", "bridgingmod"]);
+    let names: Vec<_> = instances::list(state.path()).into_iter().map(|i| i.name).collect();
+    assert_eq!(names, [MAIN, "Carry On"]);
+}
+
+#[test]
+fn an_instance_for_a_mod_takes_a_free_valid_name() {
+    use crate::instances;
+    let state = tempfile::tempdir().unwrap();
+    let main = state.path().join("game");
+    fs::create_dir_all(state.path().join("instances").join("Carry On")).unwrap();
+    let made = |name: &str| instances::create_with_mod(state.path(), &main, "x", name, &[], &[]);
+    assert_eq!(made("Carry On").unwrap(), "Carry On 2");
+    assert_eq!(made("Minimap, Worldmap & Waypoints").unwrap(), "Instance 2");
+    assert_eq!(made("Main").unwrap(), "Main 2");
+}
+
+#[test]
+fn a_built_in_mod_switched_off_reads_back_off_and_keeps_the_other_lines() {
+    let game = tempfile::tempdir().unwrap();
+    fs::write(
+        game.path().join("horizon-mods.txt"),
+        "mod.carryon:true\nkey.a.zoom:key.keyboard.c\n",
+    )
+    .unwrap();
+    set_off_native(game.path(), "carryon").unwrap();
+    assert_eq!(
+        fs::read_to_string(game.path().join("horizon-mods.txt")).unwrap(),
+        "mod.carryon:false\nkey.a.zoom:key.keyboard.c\n"
+    );
+    set_on(game.path(), "carryon", true).unwrap();
+    let list = ModList::load(game.path());
+    assert!(list.enabled.contains("carryon") && list.disabled.is_empty());
+}
+
+#[test]
+fn a_built_in_mod_is_off_where_switched_off_unless_it_edits_the_game() {
+    let game = tempfile::tempdir().unwrap();
+    let exe = tempfile::tempdir().unwrap();
+    let native = "[native]\ngame = \"26.3\"\nhorizon = \"f00125f61f794aaa3d4e950d301f353b35b6ee3d\"\nmixins = \"e59da9094f0c2fdda6c627fe9eff22dec6a906f0\"\n";
+    let module =
+        "[[native.module]]\nid = \"m\"\nfile = \"game.rs\"\nname = \"m\"\nsource = \"src/m.rs\"\n";
+    for (id, extra) in [("carryon", String::new()), ("edits", module.to_owned())] {
+        let dir = package(exe.path(), NATIVE_DIR, id, &format!("{native}{extra}"));
+        let cargo = format!("[package]\nname = \"mod-{id}\"\nversion = \"1.0.0\"\n");
+        fs::write(dir.join("Cargo.toml"), cargo).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+        fs::write(dir.join("src/m.rs"), "").unwrap();
+    }
+    set_off_native(game.path(), "carryon").unwrap();
+    set_off_native(game.path(), "edits").unwrap();
+    let checks = check_with(game.path(), Some(&exe.path().join(NATIVE_DIR)));
+    let on: Vec<_> =
+        checks.iter().map(|c| (c.id.as_str(), c.on, c.can_switch_built_in())).collect();
+    assert_eq!(on, [("carryon", false, true), ("edits", true, false)]);
+}
+
+#[test]
+fn the_install_link_fits_a_qr_code_the_tv_can_show() {
+    let id = "minimap_worldmap_waypoints_reworked";
+    let url = format!(
+        "https://github.com/UncHayweird/SunsetUWP/issues/new?template=mod-install.yml&title=Install%20{id}&mod={id}"
+    );
+    let (side, modules) = qr_modules(&url).unwrap();
+    // Version 10 or smaller: 57 squares a side, 5 px each in a 300 px panel.
+    assert!(side <= 57, "{side}");
+    assert_eq!(modules.len(), side * side);
+    // The three finder patterns' corners are dark.
+    assert!(modules[0] && modules[side - 1] && modules[(side - 1) * side]);
+}
+
+#[test]
+fn a_new_built_in_mod_is_switched_off_only_where_the_instance_has_no_line_for_it() {
+    use crate::instances;
+    let state = tempfile::tempdir().unwrap();
+    let main = state.path().join("game");
+    let other = state.path().join("instances").join("Other");
+    fs::create_dir_all(&main).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    set_on(&other, "carryon", true).unwrap();
+    instances::set_off_where_unset(state.path(), "carryon").unwrap();
+    assert!(ModList::load(&main).disabled.contains("carryon"));
+    assert!(ModList::load(&other).enabled.contains("carryon"));
+}
+
+#[test]
+fn an_instance_for_a_mod_keeps_what_it_needs_on() {
+    let game = tempfile::tempdir().unwrap();
+    let exe = tempfile::tempdir().unwrap();
+    let native = "[native]\ngame = \"26.3\"\nhorizon = \"f00125f61f794aaa3d4e950d301f353b35b6ee3d\"\nmixins = \"e59da9094f0c2fdda6c627fe9eff22dec6a906f0\"\n";
+    let mods = [
+        (
+            "wanted",
+            "[dependencies]\nmiddle = \"*\"\nextra = { version = \"*\", optional = true }\n",
+        ),
+        ("middle", "[dependencies]\nbase = \"*\"\n"),
+        ("base", ""),
+        ("extra", ""),
+        ("other", ""),
+    ];
+    for (id, deps) in mods {
+        let dir = package(exe.path(), NATIVE_DIR, id, &format!("{deps}{native}"));
+        let cargo = format!("[package]\nname = \"mod-{id}\"\nversion = \"1.0.0\"\n");
+        fs::write(dir.join("Cargo.toml"), cargo).unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+    }
+    let checks = check_with(game.path(), Some(&exe.path().join(NATIVE_DIR)));
+    assert_eq!(checks.len(), 5);
+    let mut needed = required_built_in(&checks, "wanted");
+    needed.sort();
+    assert_eq!(needed, ["base", "middle"]);
+}

@@ -1,0 +1,144 @@
+# A request to build a native mod into Sunset (docs/xbox/MOD-INSTALL.md): the console's INSTALL
+# button shows a QR code that opens the "Install a native mod" issue form on a phone. For the
+# repository owner's request only, this checks the mod id and starts an xbox-horizon build with
+# every mod in xbox/mod-builds.txt, the owner's other open requests and the requested one (with
+# Java, as console builds have). A newer request's build cancels an older one still building
+# (xbox-horizon's concurrency), so each carries every request still open.
+# Nothing is committed here: xbox-horizon's `notify` job appends the id to xbox/mod-builds.txt
+# once the build reports it compiled in, and answers the request.
+#
+# The issue's text only ever reaches the shell through env, and only a checked id goes on.
+name: mod-request
+
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+# No concurrency group: every issue on the repository starts this workflow, and a newer waiting
+# run in a group would cancel an older one, an owner's request included. Nothing here needs to
+# run one at a time; xbox-horizon's own group handles the builds.
+
+jobs:
+  request:
+    name: Start the build
+    # Anyone can open an issue on a public repository, with this form too: only the owner's
+    # request starts a build. The body test also catches a form whose label didn't exist yet.
+    if: >-
+      ${{ github.event.issue.user.login == github.repository_owner &&
+      github.event.issue.author_association == 'OWNER' &&
+      (contains(github.event.issue.labels.*.name, 'mod-install') ||
+      startsWith(github.event.issue.body, '### Mod id')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      N: ${{ github.event.issue.number }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          sparse-checkout: |
+            xbox/mod-builds.txt
+            .github/scripts/mod-request-id.sh
+          sparse-checkout-cone-mode: false
+
+      # The form's label, made the first time (the form only applies labels that exist).
+      - name: Label the request
+        run: |
+          gh label create mod-install --repo "$GITHUB_REPOSITORY" --color F9A825 --description "Native mod build request (owner only)" || true
+          gh issue edit "$N" --repo "$GITHUB_REPOSITORY" --add-label mod-install || true
+
+      # The form puts the field under "### Mod id" (.github/scripts/mod-request-id.sh).
+      - name: Read the mod id
+        id: parse
+        env:
+          BODY: ${{ github.event.issue.body }}
+        run: |
+          set -euo pipefail
+          id=$(printf '%s\n' "$BODY" | bash .github/scripts/mod-request-id.sh)
+          if [[ -z "$id" ]]; then
+            printf '%s\n' "That isn't a mod registry id. An id is letters a-z, digits and _ only, like \`carryon\`: the one shown on the console under the QR code. Open a new request with it." > reply.md
+            gh issue comment "$N" --repo "$GITHUB_REPOSITORY" --body-file reply.md
+            gh issue close "$N" --repo "$GITHUB_REPOSITORY" --reason "not planned"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      # The list as native-gen reads a list: cut at '#', split on commas and spaces, each id once.
+      - name: Check the build list
+        id: list
+        if: ${{ steps.parse.outputs.ok == 'true' }}
+        env:
+          ID: ${{ steps.parse.outputs.id }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          file=xbox/mod-builds.txt
+          ids=""
+          if [[ -f "$file" ]]; then
+            ids=$(sed 's/#.*//' "$file" | tr ', \t' '\n\n\n' | awk 'NF && !seen[$0]++')
+          fi
+          if printf '%s\n' "$ids" | grep -qxF -- "$ID"; then
+            line=$(grep -m1 -E "^[[:space:]]*$ID([[:space:],#]|$)" "$file" || true)
+            since=$(printf '%s' "${line#*#}" | grep -oE '#[0-9]+' | head -1 || true)
+            if [[ "$line" == *"#"* && -n "$since" ]]; then
+              printf '%s\n' "\`$ID\` is already built in, since $since. Every new build keeps it." > reply.md
+            else
+              printf '%s\n' "\`$ID\` is already built in (it's in xbox/mod-builds.txt). Every new build keeps it." > reply.md
+            fi
+            gh issue comment "$N" --repo "$GITHUB_REPOSITORY" --body-file reply.md
+            gh issue close "$N" --repo "$GITHUB_REPOSITORY" --reason "not planned"
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The owner's other open requests (each checked by the same rule): this build cancels
+          # one still building, so it carries them too, and its answer goes to each.
+          pending=""
+          while read -r n; do
+            [[ "$n" =~ ^[0-9]+$ && "$n" != "$N" ]] || continue
+            other=$(gh api "repos/$GITHUB_REPOSITORY/issues/$n" --jq .body | bash .github/scripts/mod-request-id.sh || true)
+            [[ -n "$other" && "$other" != "$ID" ]] || continue
+            printf '%s\n' "$ids" | grep -qxF -- "$other" && continue
+            pending+="$other"$'\n'
+          done < <(gh api --paginate "repos/$GITHUB_REPOSITORY/issues?labels=mod-install&state=open&creator=$OWNER&per_page=100" \
+            --jq '.[] | select(.pull_request == null and .author_association == "OWNER") | .number' || true)
+          # The requested id goes last.
+          list=$(printf '%s\n%s%s\n' "$ids" "$pending" "$ID" | awk 'NF && !seen[$0]++' | paste -sd, -)
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+          echo "go=true" >> "$GITHUB_OUTPUT"
+
+      # The requested id goes last: the build's answer takes the last id as this request's.
+      - name: Start the build
+        if: ${{ steps.list.outputs.go == 'true' }}
+        env:
+          LIST: ${{ steps.list.outputs.list }}
+          ID: ${{ steps.parse.outputs.id }}
+        run: |
+          set -euo pipefail
+          gh workflow run xbox-horizon.yml --repo "$GITHUB_REPOSITORY" --ref main -f native_mods="$LIST" -f java=true -f request="$N"
+          run=""
+          for _ in $(seq 1 10); do
+            sleep 6
+            run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow xbox-horizon.yml --event workflow_dispatch --limit 10 \
+              --json databaseId,number,displayTitle \
+              --jq "map(select(.displayTitle == \"Mod request #$N\")) | first | select(. != null) | \"\(.number) \(.databaseId)\"")
+            [[ -n "$run" ]] && break
+          done
+          if [[ -n "$run" ]]; then
+            number=${run% *}
+            url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/${run#* }"
+            printf '%s\n' "Build $number started for \`$ID\`: $url" "" \
+              "It takes about an hour. When it's done, this request gets a comment, and the download is the artifact **horizon-port-$number** on that page." > reply.md
+          else
+            printf '%s\n' "A build started for \`$ID\`, but its run wasn't found yet: see $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/xbox-horizon.yml (\"Mod request #$N\"). This request gets a comment when it's done." > reply.md
+          fi
+          gh issue comment "$N" --repo "$GITHUB_REPOSITORY" --body-file reply.md

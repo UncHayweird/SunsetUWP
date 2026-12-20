@@ -20,6 +20,8 @@ sha2 = "0.10.9"
 # (`mojang`), and horizon-prepare's own import and checks (`probe`).
 horizon-prepare = { path = "../../horizon/crates/horizon-prepare" }
 sha1 = "0.10"
+# The QR code BROWSE shows for asking for a build with a native mod in (`qr_modules`). MIT.
+qrcodegen = "1.8"
 
 [target.'cfg(target_vendor = "uwp")'.dependencies.windows]
 version = "0.62"

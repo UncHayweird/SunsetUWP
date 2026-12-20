@@ -15,8 +15,8 @@ use std::process::Command;
 use horizon_mod_package::index::{self, Index, Kind};
 use sunset_launcher::registry;
 use sunset_native_gen::{
-    Built, ROOT_FROM_MOD, adapt_crate, copies, crate_toml, fit_memory, fixes, ids, jar_sources,
-    list_rs, missing, mixins, read_fit_memory, refusal, unpack,
+    Built, ROOT_FROM_MOD, adapt_crate, copies, crate_toml, fit_memory, fixes, github_outputs, ids,
+    jar_sources, list_rs, missing, mixins, read_fit_memory, refusal, requested_text, unpack,
 };
 
 const GAME: &str = "26.3";
@@ -388,6 +388,20 @@ fn main() {
     print!("{summary}");
     append_env("GITHUB_STEP_SUMMARY", &summary);
     append_env("GITHUB_OUTPUT", &format!("count={}\n", built.len()));
+    let built_ids: Vec<&str> = built.iter().map(|b| b.id.as_str()).collect();
+    let left_ids: Vec<&str> = left_out.iter().map(|(id, _)| id.as_str()).collect();
+    append_env(
+        "GITHUB_OUTPUT",
+        &github_outputs(&built_ids, &left_ids, &summary),
+    );
+    // A mod request's build (MOD_REQUEST, the issue number) names the mods it was made for, so
+    // the launcher offers them a new instance.
+    if std::env::var("MOD_REQUEST").is_ok_and(|n| !n.trim().is_empty()) {
+        let listed = fs::read_to_string(root.join("xbox/mod-builds.txt")).unwrap_or_default();
+        if let Some(text) = requested_text(&built_ids, &listed) {
+            let _ = fs::write(package.join(sunset_launcher::REQUESTED), text);
+        }
+    }
 }
 
 /// The line of cargo's `text` that says what went wrong: its first error, else its last line.

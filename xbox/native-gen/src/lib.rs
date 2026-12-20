@@ -41,6 +41,39 @@ pub fn ids(text: &str) -> Vec<String> {
     out
 }
 
+/// The build's result for later jobs (`$GITHUB_OUTPUT`): `built=` and `left_out=` with the ids
+/// separated by commas, and `summary`, the run page's summary, as a multi-line value whose end
+/// marker the summary itself never holds. A mod request's answer is made from these.
+pub fn github_outputs(built: &[&str], left_out: &[&str], summary: &str) -> String {
+    let mut end = String::from("NATIVE_GEN_SUMMARY_END");
+    while summary.contains(&end) {
+        end.push('_');
+    }
+    let summary = summary.trim_end_matches('\n');
+    format!(
+        "built={}\nleft_out={}\nsummary<<{end}\n{summary}\n{end}\n",
+        built.join(","),
+        left_out.join(",")
+    )
+}
+
+/// A mod request's build: the `horizon-native-mods/requested.txt` text (`sunset_launcher::REQUESTED`)
+/// naming the mods it was requested for, the ones `built` that `xbox/mod-builds.txt`
+/// (`listed`) doesn't list yet. The launcher offers each a new instance; None when there is none.
+pub fn requested_text(built: &[&str], listed: &str) -> Option<String> {
+    let listed = ids(listed);
+    let new: Vec<&str> = built
+        .iter()
+        .copied()
+        .filter(|id| !listed.iter().any(|l| l == id))
+        .collect();
+    (!new.is_empty()).then(|| {
+        let mut text = String::from("# The native mods this build was requested for.\n");
+        text.extend(new.iter().map(|id| format!("{id}\n")));
+        text
+    })
+}
+
 /// Why the mod `m` can't be compiled into the console build, from its manifest alone.
 pub fn refusal(m: &Manifest) -> Option<String> {
     let Some(native) = &m.native else {

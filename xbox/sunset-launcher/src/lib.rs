@@ -9,7 +9,9 @@
 //!   (Horizon's loader then quits at once), so the launcher can say so before that happens.
 //! - [`needed_jars`]: the original Java jars the mods need that the game's jar folder lacks,
 //!   which PLAY downloads before the game starts ([`jars`]).
-//! - [`set_on`]: switch a mod on or off in `horizon-mods.txt`.
+//! - [`set_on`]: switch a mod on or off in `horizon-mods.txt`; [`set_off_native`] switches a
+//!   built-in mod off.
+//! - [`qr_modules`]: a QR code's squares, which the launcher draws for the phone to scan.
 //! - [`restart`]: start the game again, as mods are read only at start-up.
 //! - [`account`]: Microsoft sign-in, kept sealed, and the session PLAY hands the game.
 //! - [`first_start`]: on a console with no game files, make them (Java builds only).
@@ -70,7 +72,9 @@ pub enum Status {
     Ready,
     /// It can't run in this build, for this reason.
     Blocked(String),
-    /// A native mod compiled into this build: always on, in every instance.
+    /// A native mod compiled into this build: on unless switched off in the instance
+    /// (`mod.<id>:false`), and on in every instance if it edits the game
+    /// ([`ModCheck::edits_game`]).
     BuiltIn,
 }
 
@@ -82,9 +86,12 @@ pub struct ModCheck {
     pub name: String,
     pub version: String,
     pub kind: Kind,
-    /// Switched on in `horizon-mods.txt`.
+    /// Switched on in `horizon-mods.txt` (a built-in mod: not switched off there).
     pub on: bool,
     pub status: Status,
+    /// A built-in mod whose game edits are compiled into the game's own code: it can't be
+    /// switched off, so it is on in every instance ([`edits_game`]).
+    pub edits_game: bool,
     pub path: PathBuf,
 }
 
@@ -92,6 +99,10 @@ impl ModCheck {
     /// Whether the launcher may switch it on.
     pub fn can_turn_on(&self) -> bool {
         self.status == Status::Ready
+    }
+    /// Whether the launcher may switch this built-in mod on and off in an instance.
+    pub fn can_switch_built_in(&self) -> bool {
+        self.status == Status::BuiltIn && !self.edits_game
     }
     /// Its second line: kind and version.
     pub fn detail(&self) -> String {
@@ -113,7 +124,7 @@ pub fn check(game_dir: &Path) -> Vec<ModCheck> {
 /// [`check`] with the built-in mods' folder given (`None`: no built-in mods).
 pub fn check_with(game_dir: &Path, built_dir: Option<&Path>) -> Vec<ModCheck> {
     let list = ModList::load(game_dir);
-    let built = built_dir.map(built_in).unwrap_or_default();
+    let built = built_dir.map(|dir| built_in(dir, &list)).unwrap_or_default();
     let mut paths = find(&game_dir.join(DIR));
     paths.extend(find(&game_dir.join(NATIVE_DIR)));
     let mut checks: Vec<ModCheck> = paths.into_iter().map(|path| check_one(&list, path)).collect();
@@ -138,8 +149,68 @@ pub fn check_with(game_dir: &Path, built_dir: Option<&Path>) -> Vec<ModCheck> {
     checks
 }
 
-/// The native mods compiled into this build: their packages in `dir`, each named by its id.
-fn built_in(dir: &Path) -> Vec<ModCheck> {
+/// The ids of the native mods compiled into this build (`horizon-native-mods/` beside the
+/// executable).
+pub fn built_in_ids() -> Vec<String> {
+    let dir = std::env::current_exe().map(|exe| exe.with_file_name(NATIVE_DIR));
+    dir.map(|dir| built_in(&dir, &ModList::default()).into_iter().map(|c| c.id).collect())
+        .unwrap_or_default()
+}
+
+/// The file in `horizon-native-mods/` beside the executable naming, one id per line, the
+/// built-in native mods a mod request's build was made for (xbox/native-gen writes it). The
+/// launcher offers those a new instance on the build's first start.
+pub const REQUESTED: &str = "requested.txt";
+
+/// The ids in this build's [`REQUESTED`] file; none when it isn't there.
+pub fn requested_ids() -> Vec<String> {
+    let path = std::env::current_exe().map(|exe| exe.with_file_name(NATIVE_DIR).join(REQUESTED));
+    path.and_then(std::fs::read_to_string)
+        .map(|text| {
+            text.lines()
+                .map(|l| l.split('#').next().unwrap_or("").trim().to_owned())
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The built-in mods in `checks` that built-in mod `id` needs on the client, directly or through
+/// another one (required dependencies only), so an instance made for `id` keeps them on.
+pub fn required_built_in(checks: &[ModCheck], id: &str) -> Vec<String> {
+    let built: Vec<&ModCheck> = checks.iter().filter(|c| c.status == Status::BuiltIn).collect();
+    let mut needed: Vec<String> = Vec::new();
+    let mut todo = vec![id.to_owned()];
+    while let Some(next) = todo.pop() {
+        let Some(package) =
+            built.iter().find(|c| c.id == next).and_then(|c| Package::read(&c.path).ok())
+        else {
+            continue;
+        };
+        for (dep, value) in &package.manifest.dependencies {
+            let details = value.details();
+            let client = details.side == Side::Both || details.side == Side::Client;
+            let known = built.iter().any(|c| c.id == *dep);
+            if !details.optional && client && known && dep != id && !needed.contains(dep) {
+                needed.push(dep.clone());
+                todo.push(dep.clone());
+            }
+        }
+    }
+    needed
+}
+
+/// Whether native mod `m` edits the game (mixins, modules or bridges): CI compiles those edits
+/// into the game's own code, so the mod can't be switched off in one instance only.
+pub fn edits_game(m: &horizon_mod_package::Manifest) -> bool {
+    m.native
+        .as_ref()
+        .is_some_and(|n| !n.mixin.is_empty() || !n.module.is_empty() || !n.bridge.is_empty())
+}
+
+/// The native mods compiled into this build: their packages in `dir`, each named by its id, on
+/// unless `list` switches them off.
+fn built_in(dir: &Path, list: &ModList) -> Vec<ModCheck> {
     let mut paths: Vec<PathBuf> =
         std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
     paths.sort();
@@ -147,13 +218,15 @@ fn built_in(dir: &Path) -> Vec<ModCheck> {
         .into_iter()
         .filter_map(|path| {
             let m = Package::read(&path).ok()?.manifest;
+            let edits_game = edits_game(&m);
             Some(ModCheck {
                 name: if m.name.is_empty() { m.id.clone() } else { m.name.clone() },
+                on: edits_game || !list.disabled.contains(&m.id),
                 id: m.id,
                 version: m.version,
                 kind: Kind::Native,
-                on: true,
                 status: Status::BuiltIn,
+                edits_game,
                 path,
             })
         })
@@ -185,6 +258,7 @@ fn check_one(list: &ModList, path: PathBuf) -> ModCheck {
                 kind,
                 on: list.enabled.contains(&m.id),
                 status,
+                edits_game: false,
                 path,
             }
         }
@@ -195,6 +269,7 @@ fn check_one(list: &ModList, path: PathBuf) -> ModCheck {
             version: String::new(),
             kind: Kind::Unreadable,
             status: Status::Blocked(explain(&why)),
+            edits_game: false,
             path,
         },
     }
@@ -222,10 +297,10 @@ pub fn play_blocker(checks: &[ModCheck], game_dir: &Path) -> Option<String> {
         let Status::Blocked(why) = &c.status else { unreachable!() };
         return Some(format!("{} is on but can't run: {why}", c.name));
     }
-    // Built-in mods always load, so the others' rules count them.
+    // Built-in mods load unless switched off, so the others' rules count them.
     let packages: Vec<Package> = checks
         .iter()
-        .filter(|c| (c.on && c.kind != Kind::Native) || c.status == Status::BuiltIn)
+        .filter(|c| c.on && (c.kind != Kind::Native || c.status == Status::BuiltIn))
         .filter_map(|c| Package::read(&c.path).ok())
         .collect();
     let manifests: Vec<_> = packages.iter().map(|p| &p.manifest).collect();
@@ -243,7 +318,9 @@ pub fn play_blocker(checks: &[ModCheck], game_dir: &Path) -> Option<String> {
 pub fn needed_jars(checks: &[ModCheck], store: &Path) -> Vec<jars::Needed> {
     let packages: Vec<(String, Package, bool)> = checks
         .iter()
-        .filter(|c| (c.on && c.kind != Kind::Native && c.can_turn_on()) || c.status == Status::BuiltIn)
+        .filter(|c| {
+            c.on && ((c.kind != Kind::Native && c.can_turn_on()) || c.status == Status::BuiltIn)
+        })
         .filter_map(|c| {
             let built_in = c.status == Status::BuiltIn;
             Package::read(&c.path).ok().map(|p| (c.name.clone(), p, built_in))
@@ -267,6 +344,24 @@ pub fn set_on(game_dir: &Path, id: &str, on: bool) -> std::io::Result<()> {
         list.enabled.remove(id);
     }
     std::fs::write(game_dir.join(horizon_mod_package::mod_list::FILE), list.serialize())
+}
+
+/// Switch built-in native mod `id` off in the game folder's `horizon-mods.txt` (`mod.<id>:false`),
+/// keeping its other lines; [`set_on`] switches it on again.
+pub fn set_off_native(game_dir: &Path, id: &str) -> std::io::Result<()> {
+    let mut list = ModList::load(game_dir);
+    list.enabled.remove(id);
+    list.disabled.insert(id.to_owned());
+    std::fs::write(game_dir.join(horizon_mod_package::mod_list::FILE), list.serialize())
+}
+
+/// The squares of a QR code holding `text` (error correction M, or better when it fits the same
+/// size): the side's length and the squares row by row, `true` dark. None when it is too long.
+pub fn qr_modules(text: &str) -> Option<(usize, Vec<bool>)> {
+    let qr = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()?;
+    let side = qr.size();
+    let modules = (0..side).flat_map(|y| (0..side).map(move |x| (x, y)));
+    Some((side as usize, modules.map(|(x, y)| qr.get_module(x, y)).collect()))
 }
 
 /// The switched-on mods' ids, to compare with the ones the game loaded at its start.

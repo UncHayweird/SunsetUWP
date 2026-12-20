@@ -1978,6 +1978,10 @@ impl Title {
             Hit::SignOut => launcher.sign_out(),
             Hit::PrepareTest => launcher.prepare_test(),
             Hit::FreshStart => launcher.fresh_start(),
+            Hit::RequestBuild(i) => launcher.request_build(i),
+            Hit::CloseRequest => launcher.close_request(),
+            Hit::AcceptOffer => launcher.accept_offer(),
+            Hit::DeclineOffer => launcher.decline_offer(),
         }
         Action::None
     }

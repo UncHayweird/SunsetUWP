@@ -6,6 +6,7 @@
 //! (`xbox/uwp-host`) takes that file away and starts the game in that instance's folder, at
 //! Horizon's title screen. Quitting the game restarts into the launcher. `instance.txt` remembers
 //! the instance the launcher has selected. The game data (`resources`) and logs (`home`) are shared.
+use horizon_mod_package::mod_list::{self, ModList};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,9 @@ pub const LAUNCH: &str = "launch.txt";
 pub const DIR: &str = "instances";
 /// The first instance's name: its folder is `LocalState\game`.
 pub const MAIN: &str = "Main";
+/// The file in LocalState listing the built-in native mods the launcher has offered a new
+/// instance for, one id per line (`#` starts a comment).
+pub const OFFERED: &str = "native-mods-offered.txt";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instance {
@@ -102,6 +106,110 @@ pub fn create(state: &Path, options_from: &Path) -> Result<String, String> {
         fs::copy(&options, dir.join("options.txt")).map_err(|e| format!("options.txt: {e}"))?;
     }
     Ok(name)
+}
+
+/// Makes a new instance with built-in native mod `id` on and the other built-in mods in `built`
+/// off, except those in `keep` (what `id` needs, [`crate::required_built_in`]), named `name` when
+/// that is a valid name ("<name> 2" when taken), else "Instance N". It copies `options_from`'s
+/// `options.txt` as [`create`] does. Returns the new instance's name.
+pub fn create_with_mod(
+    state: &Path,
+    options_from: &Path,
+    id: &str,
+    name: &str,
+    built: &[String],
+    keep: &[String],
+) -> Result<String, String> {
+    let free =
+        |n: &String| valid_name(n) && !n.eq_ignore_ascii_case(MAIN) && !dir_of(state, n).exists();
+    let named = valid_name(name)
+        .then(|| {
+            std::iter::once(name.to_owned())
+                .chain((2..1000).map(|n| format!("{name} {n}")))
+                .find(|n| free(n))
+        })
+        .flatten();
+    let name = match named {
+        Some(name) => name,
+        None => (2..1000)
+            .map(|n| format!("Instance {n}"))
+            .find(|n| free(n))
+            .ok_or("too many instances")?,
+    };
+    let dir = dir_of(state, &name);
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let options = options_from.join("options.txt");
+    if options.is_file() {
+        fs::copy(&options, dir.join("options.txt")).map_err(|e| format!("options.txt: {e}"))?;
+    }
+    let mut mods = ModList::default();
+    mods.enabled.insert(id.to_owned());
+    mods.disabled.extend(built.iter().filter(|b| *b != id && !keep.contains(b)).cloned());
+    let path = dir.join(mod_list::FILE);
+    fs::write(&path, mods.serialize()).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(name)
+}
+
+/// The ids listed in LocalState's [`OFFERED`] file; none when it isn't there or lists none.
+fn offered(state: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(state.join(OFFERED)).ok()?;
+    let ids: Vec<String> = text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// The built-in native mods (`built`) not yet offered a new instance. With no record yet (the
+/// first start of a build that keeps one), the mods the build was requested for (`requested`,
+/// [`crate::requested_ids`]) are offered and the rest recorded as offered, as instances already
+/// had them on. A build with no built-in mods leaves the record as it is.
+pub fn pending_offers(state: &Path, built: &[String], requested: &[String]) -> Vec<String> {
+    if built.is_empty() {
+        return Vec::new();
+    }
+    let done = match offered(state) {
+        Some(done) => done,
+        None => {
+            let done: Vec<String> =
+                built.iter().filter(|id| !requested.contains(id)).cloned().collect();
+            let mut text =
+                "# Built-in native mods the launcher has offered a new instance for.\n".to_owned();
+            text.extend(done.iter().map(|id| format!("{id}\n")));
+            let _ = fs::write(state.join(OFFERED), text);
+            done
+        }
+    };
+    built.iter().filter(|id| !done.contains(id)).cloned().collect()
+}
+
+/// Records that built-in native mod `id` was offered, once.
+pub fn mark_offered(state: &Path, id: &str) -> Result<(), String> {
+    let path = state.join(OFFERED);
+    let mut text = fs::read_to_string(&path).unwrap_or_default();
+    if offered(state).unwrap_or_default().iter().any(|done| done == id) {
+        return Ok(());
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text += &format!("{id}\n");
+    fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Switches built-in native mod `id` off in every instance whose folder exists and whose
+/// `horizon-mods.txt` has no line for it yet, so a newly built-in mod leaves them as they were.
+pub fn set_off_where_unset(state: &Path, id: &str) -> Result<(), String> {
+    for instance in list(state).into_iter().filter(|i| i.dir.is_dir()) {
+        let mods = ModList::load(&instance.dir);
+        if mods.enabled.contains(id) || mods.disabled.contains(id) {
+            continue;
+        }
+        crate::set_off_native(&instance.dir, id).map_err(|e| format!("{}: {e}", instance.name))?;
+    }
+    Ok(())
 }
 
 /// Deletes instance `name` and everything in it; Main can't go. Selected, Main is selected.

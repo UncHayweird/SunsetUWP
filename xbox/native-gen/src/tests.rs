@@ -848,3 +848,29 @@ fn the_fit_memory_comes_back_as_it_was_kept_and_drops_what_the_checkout_lacks() 
     assert_eq!(widen, vec![(root.join("horizon/crates/a/src/lib.rs"), "Parked.tridents".to_owned())]);
     assert!(linked.is_empty());
 }
+
+#[test]
+fn github_outputs_name_the_built_and_left_out_ids_and_carry_the_summary() {
+    let summary = "## Native mods\n\n- compiled in: **a** 1.0\n- compiled in: **b** 2.0\n\
+        - left out: **c**: it isn't in Horizon's registry\n";
+    let out = github_outputs(&["a", "b"], &["c"], summary);
+    assert_eq!(
+        out,
+        "built=a,b\nleft_out=c\nsummary<<NATIVE_GEN_SUMMARY_END\n## Native mods\n\n\
+         - compiled in: **a** 1.0\n- compiled in: **b** 2.0\n\
+         - left out: **c**: it isn't in Horizon's registry\nNATIVE_GEN_SUMMARY_END\n"
+    );
+    assert!(github_outputs(&[], &[], "x\n").starts_with("built=\nleft_out=\n"));
+    // A summary holding the end marker gets a longer one.
+    let odd = github_outputs(&[], &["d"], "- left out: **d**: NATIVE_GEN_SUMMARY_END\n");
+    assert!(odd.ends_with("\nNATIVE_GEN_SUMMARY_END_\n"), "{odd}");
+}
+
+#[test]
+fn a_request_build_names_the_built_mods_the_list_lacks() {
+    let listed = "# Mods every request's build keeps.\naccurate_placement\nbebpm  # #12 build 70\n";
+    let text = requested_text(&["accurate_placement", "carryon", "bebpm", "gyro"], listed).unwrap();
+    let ids: Vec<_> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(ids, ["carryon", "gyro"]);
+    assert!(requested_text(&["bebpm"], listed).is_none());
+}

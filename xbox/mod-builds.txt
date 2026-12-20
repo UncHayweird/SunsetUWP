@@ -1,0 +1,64 @@
+# Native mods built into every mod-request build (docs/xbox/MOD-INSTALL.md).
+#
+# One registry id per line; '#' starts a comment. Order matters: of two rival mods, the first
+# listed wins. A mod request (.github/workflows/mod-request.yml) dispatches xbox-horizon with this
+# whole list plus the requested id, and the build appends that id here (with the request and
+# build numbers) only after the build reports it compiled in. Every request build carries every
+# mod listed, so installing it never takes away a mod an instance uses.
+#
+# Native-gen never reads this file, and it isn't in the build's push paths: push builds and
+# releases stay without native mods. Builds read xbox/native-mods.txt, a different file.
+accurate_placement
+bebpm
+big_nukes_native
+blazematica
+bobby_horizon
+bodymotion
+client_seed_loader
+convenientnametags
+craftingpad
+createaddition
+crystal_visuals
+easymagic
+elytraslot
+eternity_world_map
+flair
+fpvhorizon
+freecam_plus
+gamma
+grindenchantments
+gui_tween
+gyro
+horizonmatica
+invisibleframes
+ironfurnaces_foundry
+kotost_aura
+learnordie
+living_hands
+map_preview
+mcaccel
+minelights
+minimap_worldmap_waypoints_reworked
+more_chat_history
+mousewheelie
+netfeez_aurora_lights
+radiantgear
+respectmytrims
+rreturn
+skins_3d
+smooth_scrolling
+smwyg
+spatial_gui
+spider_man
+storagedrawers
+things
+tokimistoolshed
+toocheap
+trailgrid_maps
+trinkets
+universal_viewer
+universalbonemeal
+universalgraves
+visuality
+voice_chat
+yungsbridges

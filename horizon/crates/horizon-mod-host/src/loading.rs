@@ -33,12 +33,33 @@ pub fn main_with(
         std::process::exit(1);
     }
     let exe = std::env::current_exe();
-    let native: Result<_, Box<dyn std::error::Error + Send + Sync>> = exe
-        .as_ref()
-        .map_err(|e| e.to_string().into())
-        .and_then(|exe| {
-            horizon_mod_package::runtime::Runtime::load(exe, built).map_err(Into::into)
-        });
+    let load = |built| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+        exe.as_ref()
+            .map_err(|e| e.to_string().into())
+            .and_then(|exe| {
+                horizon_mod_package::runtime::Runtime::load(exe, built).map_err(Into::into)
+            })
+    };
+    let mut native = load(built);
+    // Sunset (Xbox port): a built-in native mod switched off in this game folder's
+    // `horizon-mods.txt` (`mod.<id>:false`) isn't loaded in it.
+    let mut mods = mods;
+    let disabled =
+        horizon_mod_package::mod_list::ModList::load(&startup.launch().context.game_dir).disabled;
+    let off = match &native {
+        Ok(loaded) => switched_off(loaded.packages(), &disabled),
+        Err(_) => Default::default(),
+    };
+    if !off.is_empty() {
+        // Once per run: `Runtime` keeps the list for the whole game.
+        let kept: Vec<_> = built
+            .iter()
+            .filter(|b| !off.contains(b.id))
+            .copied()
+            .collect();
+        mods.retain(|entry| !off.contains(entry.fields().id));
+        native = load(Box::leak(kept.into_boxed_slice()));
+    }
     let native = match native {
         Ok(native) => native,
         Err(error) => {
@@ -210,6 +231,25 @@ pub fn main_with(
     );
 }
 
+/// Sunset (Xbox port): the built-in native mods in `disabled` that can be left out. A mod with
+/// game edits (mixins, modules or bridges) is compiled into the game's own code, so it stays.
+fn switched_off(
+    packages: &[horizon_mod_package::packages::AdjacentManifest],
+    disabled: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    packages
+        .iter()
+        .map(|p| &p.manifest)
+        .filter(|m| disabled.contains(&m.id))
+        .filter(|m| {
+            !m.native.as_ref().is_some_and(|n| {
+                !n.mixin.is_empty() || !n.module.is_empty() || !n.bridge.is_empty()
+            })
+        })
+        .map(|m| m.id.clone())
+        .collect()
+}
+
 /// A mod's profiler scope is the game's span, boxed only while something would see it: with
 /// spans off and no sampler it costs one check and no allocation.
 fn install_native_profile_spans() {
@@ -221,6 +261,34 @@ fn install_native_profile_spans() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn switched_off_native_mods_are_left_out_unless_they_edit_the_game() {
+        const REV: &str = "f00125f61f794aaa3d4e950d301f353b35b6ee3d";
+        let package = |id: &str, extra: &str| horizon_mod_package::packages::AdjacentManifest {
+            path: id.into(),
+            manifest: horizon_mod_package::Manifest::parse(&format!(
+                "id='{id}'\nname='{id}'\nversion='1'\napi='0.2'\ncapabilities=['registries']\n\
+                 [native]\ngame='26.3'\nhorizon='{REV}'\nmixins='{REV}'\n{extra}"
+            ))
+            .unwrap(),
+            has_icon: false,
+        };
+        let packages = [
+            package("plain", ""),
+            package(
+                "edits",
+                "[[native.module]]\nid='m'\nfile='game.rs'\nname='m'\nsource='src/m.rs'\n",
+            ),
+            package("kept", ""),
+        ];
+        let disabled = ["plain", "edits", "not_built"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        let off = super::switched_off(&packages, &disabled);
+        assert_eq!(off.into_iter().collect::<Vec<_>>(), ["plain"]);
+    }
+
     #[test]
     fn native_mod_scope_reaches_the_game_profiler() {
         use horizon_client::spans;

@@ -1,0 +1,18 @@
+# The console's INSTALL button (a QR code) opens this form pre-filled:
+# issues/new?template=mod-install.yml&title=Install%20<id>&mod=<id>
+# Only the repository owner's requests start a build (.github/workflows/mod-request.yml).
+name: Install a native mod
+description: Build a native mod into Sunset (owner only)
+title: "Install "
+labels: ["mod-install"]
+body:
+  - type: input
+    id: mod
+    attributes:
+      label: Mod id
+      description: The mod registry id shown on the console (letters a-z, digits, _)
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: "A build starts by itself and this request gets a comment when it's done. Steps: docs/xbox/MOD-INSTALL.md"

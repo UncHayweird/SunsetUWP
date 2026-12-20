@@ -106,6 +106,14 @@ pub(super) enum Hit {
     /// START FRESH TEST (build 64): the first press asks, the second moves the game files aside
     /// and restarts into the first start.
     FreshStart,
+    /// INSTALL on a native mod in BROWSE: the QR code that asks for a build with it built in.
+    RequestBuild(usize),
+    /// CLOSE on that QR code.
+    CloseRequest,
+    /// YES to a new instance with a newly built-in mod on.
+    AcceptOffer,
+    /// NO to it: the mod stays off in every instance until switched on in MODS.
+    DeclineOffer,
 }
 
 /// The sub-tabs of MODS and BROWSE.
@@ -160,6 +168,11 @@ struct Browse {
     index: Option<Arc<Index>>,
     /// What the section offers, most downloaded first.
     listings: Vec<Listing>,
+    /// Beside `listings`: whether each is a native mod, and whether that is built in.
+    native: Vec<bool>,
+    built_in: Vec<bool>,
+    /// The ids of the native mods built into this build.
+    built: Vec<String>,
     /// What the worker is doing, or why it failed.
     status: Option<(String, bool)>,
     loading: Option<Receiver<Result<Loaded, String>>>,
@@ -171,12 +184,25 @@ struct Browse {
 impl Browse {
     /// The section's entries from the index, each with what `dir` holds of it.
     fn relist(&mut self, section: Section, dir: &Path) {
+        self.native.clear();
+        self.built_in.clear();
         let Some(index) = &self.index else {
             self.listings.clear();
             return;
         };
         self.listings = match section {
-            Section::Mods => mod_registry::listings(index, dir),
+            Section::Mods => {
+                let mut out = mod_registry::listings(index, dir);
+                self.native = vec![false; out.len()];
+                self.built_in = vec![false; out.len()];
+                // Native mods after the content mods: INSTALL asks for a build with one in.
+                for (listing, built_in) in mod_registry::native_listings(index, &self.built) {
+                    out.push(listing);
+                    self.native.push(true);
+                    self.built_in.push(built_in);
+                }
+                out
+            }
             Section::Modpacks => Vec::new(),
             Section::ResourcePacks | Section::ShaderPacks => {
                 let mut out: Vec<Listing> = index
@@ -203,6 +229,8 @@ impl Browse {
                 out
             }
         };
+        self.native.resize(self.listings.len(), false);
+        self.built_in.resize(self.listings.len(), false);
         let pages = self.listings.len().div_ceil(ROWS).max(1);
         self.page = self.page.min(pages - 1);
     }
@@ -230,6 +258,29 @@ struct Preparing {
     /// The instance PLAY starts once it is written.
     instance: String,
     done: Receiver<Result<Option<Account>, String>>,
+}
+
+/// INSTALL's QR code for a native mod: the issue form, filled in, that asks for a build with it.
+struct Request {
+    id: String,
+    name: String,
+    /// The QR code's side and squares (`sunset_launcher::qr_modules`).
+    qr: Option<(usize, Vec<bool>)>,
+}
+
+/// The pre-filled issue form that asks for a Sunset build with native mod `id` built in.
+fn request_url(id: &str) -> String {
+    format!(
+        "https://github.com/UncHayweird/SunsetUWP/issues/new?template=mod-install.yml&title=Install%20{id}&mod={id}"
+    )
+}
+
+/// A newly built-in native mod, offered a new instance on PLAY.
+struct Offer {
+    id: String,
+    name: String,
+    /// It edits the game, so it is on in every instance.
+    edits_game: bool,
 }
 
 struct Loaded {
@@ -283,6 +334,10 @@ pub(super) struct Launcher {
     probe_note: RefCell<Option<String>>,
     /// This build has Java and the probe (never a release).
     probe_available: bool,
+    /// BROWSE's QR code for a native mod, while it shows.
+    request: RefCell<Option<Request>>,
+    /// The newly built-in mod PLAY offers a new instance for.
+    offer: RefCell<Option<Offer>>,
 }
 
 impl Launcher {
@@ -322,6 +377,8 @@ impl Launcher {
                     .map(|why| format!("Start fresh: {why}")),
             ),
             probe_available: ::sunset_launcher::probe::available(),
+            request: RefCell::default(),
+            offer: RefCell::default(),
         };
         let account = account::signed_in(&launcher.state);
         log::info!(
@@ -334,6 +391,7 @@ impl Launcher {
         );
         *launcher.account.borrow_mut() = account;
         launcher.refresh();
+        launcher.next_offer(true);
         Some(launcher)
     }
 
@@ -363,6 +421,9 @@ impl Launcher {
         }
         let pages = checks.len().div_ceil(ROWS).max(1);
         self.page.set(self.page.get().min(pages - 1));
+        if let Ok(mut browse) = self.browse.try_borrow_mut() {
+            browse.built = built_ids(&checks, false);
+        }
         *self.checks.borrow_mut() = checks;
         *self.blocker.borrow_mut() = blocker;
     }
@@ -391,6 +452,13 @@ impl Launcher {
 
     /// B or Escape: from another tab back to PLAY. False when there was nowhere to go.
     pub(super) fn back(&self) -> bool {
+        if self.request.borrow_mut().take().is_some() {
+            return true;
+        }
+        // B hides the offer until the next start; it stays unanswered.
+        if self.tab.get() == Tab::Home && self.offer.borrow_mut().take().is_some() {
+            return true;
+        }
         if self.confirm_delete.take().is_some() || self.confirm_remove.borrow_mut().take().is_some()
         {
             return true;
@@ -412,6 +480,7 @@ impl Launcher {
 
     pub(super) fn open_tab(&self, tab: Tab) {
         self.tab.set(tab);
+        self.request.borrow_mut().take();
         if tab == Tab::Mods && self.section.get() == Section::Modpacks {
             self.section.set(Section::Mods);
         }
@@ -632,6 +701,104 @@ impl Launcher {
         let mut browse = self.browse.borrow_mut();
         let section = self.section.get();
         browse.relist(section, &self.dir());
+    }
+
+    /// INSTALL on native mod `i` in BROWSE: shows the QR code of the form that asks for a Sunset
+    /// build with it built in. The console can't compile it itself.
+    pub(super) fn request_build(&self, i: usize) {
+        let browse = self.browse.borrow();
+        let native = browse.native.get(i) == Some(&true) && browse.built_in.get(i) == Some(&false);
+        let Some(listing) = browse.listings.get(i).filter(|_| native) else {
+            return;
+        };
+        log::info!("Sunset launcher: asking for a build with {}", listing.id);
+        *self.request.borrow_mut() = Some(Request {
+            id: listing.id.clone(),
+            name: listing.name.clone(),
+            qr: ::sunset_launcher::qr_modules(&request_url(&listing.id)),
+        });
+    }
+
+    pub(super) fn close_request(&self) {
+        self.request.borrow_mut().take();
+    }
+
+    /// The next built-in mod not yet offered a new instance, if any. At the launcher's start
+    /// (`first`), each new one that can be switched off is switched off in every instance that
+    /// has no line for it, so the instances stay as they were.
+    fn next_offer(&self, first: bool) {
+        let checks = self.checks.borrow().clone();
+        let requested = ::sunset_launcher::requested_ids();
+        let pending =
+            instances::pending_offers(&self.state, &built_ids(&checks, false), &requested);
+        if first {
+            for id in &pending {
+                let switchable = checks
+                    .iter()
+                    .any(|c| c.id == *id && c.can_switch_built_in());
+                if switchable && let Err(e) = instances::set_off_where_unset(&self.state, id) {
+                    log::warn!("Sunset launcher: {id} couldn't be switched off: {e}");
+                }
+            }
+            if !pending.is_empty() {
+                self.refresh();
+            }
+        }
+        *self.offer.borrow_mut() = pending.first().and_then(|id| {
+            let c = checks
+                .iter()
+                .find(|c| c.id == *id && c.status == Status::BuiltIn)?;
+            Some(Offer {
+                id: c.id.clone(),
+                name: c.name.clone(),
+                edits_game: c.edits_game,
+            })
+        });
+    }
+
+    /// YES to the offer: a new instance named after the mod, with it on and the other built-in
+    /// mods that can be switched off off, selected.
+    pub(super) fn accept_offer(&self) {
+        let Some(offer) = self.offer.borrow_mut().take() else {
+            return;
+        };
+        let checks = self.checks.borrow().clone();
+        let built = built_ids(&checks, true);
+        // What the mod needs stays on, or the new instance couldn't start.
+        let keep = ::sunset_launcher::required_built_in(&checks, &offer.id);
+        let made = instances::create_with_mod(
+            &self.state,
+            &self.dir(),
+            &offer.id,
+            &offer.name,
+            &built,
+            &keep,
+        )
+        .and_then(|name| instances::select(&self.state, &name).map(|()| name));
+        *self.note.borrow_mut() = Some(match made {
+            Ok(name) => {
+                log::info!("Sunset launcher: made instance {name} with {} on", offer.id);
+                *self.browse.borrow_mut() = Browse::default();
+                if let Err(e) = instances::mark_offered(&self.state, &offer.id) {
+                    log::warn!("Sunset launcher: {e}");
+                }
+                format!("Made {name} with {} on. PLAY starts it.", offer.name)
+            }
+            Err(e) => format!("Couldn't make an instance: {e}"),
+        });
+        self.refresh();
+        self.next_offer(false);
+    }
+
+    /// NO to the offer: the mod stays off; MODS switches it on.
+    pub(super) fn decline_offer(&self) {
+        let Some(offer) = self.offer.borrow_mut().take() else {
+            return;
+        };
+        if let Err(e) = instances::mark_offered(&self.state, &offer.id) {
+            log::warn!("Sunset launcher: {e}");
+        }
+        self.next_offer(false);
     }
 
     pub(super) fn new_instance(&self) {
@@ -1106,10 +1273,19 @@ impl Launcher {
         let Some(c) = self.checks.borrow().get(i).cloned() else {
             return;
         };
-        if (!c.on && !c.can_turn_on()) || c.status == Status::BuiltIn {
+        let built_in = c.status == Status::BuiltIn;
+        if built_in && !c.can_switch_built_in() {
             return;
         }
-        if let Err(e) = ::sunset_launcher::set_on(&self.dir(), &c.id, !c.on) {
+        if !built_in && !c.on && !c.can_turn_on() {
+            return;
+        }
+        let saved = if built_in && c.on {
+            ::sunset_launcher::set_off_native(&self.dir(), &c.id)
+        } else {
+            ::sunset_launcher::set_on(&self.dir(), &c.id, !c.on)
+        };
+        if let Err(e) = saved {
             *self.note.borrow_mut() = Some(format!("Couldn't save horizon-mods.txt: {e}"));
         }
         log::info!(
@@ -1264,6 +1440,12 @@ impl Launcher {
     }
 
     fn home(&self, f: &mut Frame, atlas: &HudAtlas, batch: &mut HudBatch, cursor: (f32, f32)) {
+        // A newly built-in mod's question takes the instance card's place until YES, NO or B.
+        if self.offer.borrow().is_some() {
+            self.offer_card(f, atlas, batch, cursor);
+            self.account_card(f, atlas, batch, cursor);
+            return;
+        }
         let on = self.checks.borrow().iter().filter(|c| c.on).count();
         let worlds = self
             .instances
@@ -1347,6 +1529,157 @@ impl Launcher {
             color,
         );
         self.account_card(f, atlas, batch, cursor);
+    }
+
+    /// PLAY's question when a native mod is newly built in: a new instance with it on? It sits
+    /// where the instance card does, which comes back once it is answered (or hidden with B).
+    fn offer_card(
+        &self,
+        f: &mut Frame,
+        atlas: &HudAtlas,
+        batch: &mut HudBatch,
+        cursor: (f32, f32),
+    ) {
+        let offer = self.offer.borrow();
+        let Some(offer) = &*offer else {
+            return;
+        };
+        let question = format!(
+            "{} is now built in. Make a new instance with it on?",
+            offer.name
+        );
+        let mut lines: Vec<(String, u32)> = f
+            .wrap(atlas, &question, 16.0, 384.0, 3)
+            .into_iter()
+            .map(|l| (l, TEXT))
+            .collect();
+        if offer.edits_game {
+            let note = "It changes the game itself, so it is on in every instance.";
+            lines.extend(
+                f.wrap(atlas, note, 13.0, 384.0, 2)
+                    .into_iter()
+                    .map(|l| (l, SUN)),
+            );
+        }
+        let card_h = 120.0 + lines.len() as f32 * 22.0;
+        let card = [48.0, 672.0 - card_h, 440.0, card_h];
+        f.fill(atlas, batch, card, SHEET);
+        f.outline(atlas, batch, card, 2.0, SUN);
+        let mut y = card[1] + 24.0;
+        f.text(atlas, batch, "NEW MOD BUILT IN", 76.0, y, 13.0, SUN);
+        y += 28.0;
+        for (l, color) in &lines {
+            let size = if *color == TEXT { 16.0 } else { 13.0 };
+            f.text(atlas, batch, l, 76.0, y, size, *color);
+            y += 22.0;
+        }
+        let yes = [76.0, y + 6.0, 180.0, 40.0];
+        let no = [280.0, y + 6.0, 180.0, 40.0];
+        self.button(
+            f,
+            atlas,
+            batch,
+            cursor,
+            Hit::AcceptOffer,
+            "YES",
+            yes,
+            ButtonStyle::Solid,
+        );
+        self.button(
+            f,
+            atlas,
+            batch,
+            cursor,
+            Hit::DeclineOffer,
+            "NO",
+            no,
+            ButtonStyle::Outline,
+        );
+    }
+
+    /// BROWSE's QR code for a native mod: the phone opens the filled-in form that asks for a
+    /// Sunset build with it built in.
+    fn request_card(
+        &self,
+        f: &mut Frame,
+        atlas: &HudAtlas,
+        batch: &mut HudBatch,
+        cursor: (f32, f32),
+        request: &Request,
+    ) {
+        let line = format!("{}: ask for a Sunset build with it built in", request.name);
+        self.sheet(f, atlas, batch, "INSTALL", &line);
+        // The QR code on white with a quiet zone of 4 squares, about 320 px across.
+        let (qx, qy, box_side) = (96.0, 180.0, 330.0);
+        if let Some((side, modules)) = &request.qr {
+            let cells = *side as f32 + 8.0;
+            let px = (box_side / cells).floor().max(1.0);
+            let whole = px * cells;
+            f.fill(
+                atlas,
+                batch,
+                [qx, qy, whole, whole],
+                rgba(255, 255, 255, 255),
+            );
+            for (n, dark) in modules.iter().enumerate() {
+                if *dark {
+                    let (mx, my) = ((n % side) as f32 + 4.0, (n / side) as f32 + 4.0);
+                    f.fill(
+                        atlas,
+                        batch,
+                        [qx + mx * px, qy + my * px, px, px],
+                        rgba(0, 0, 0, 255),
+                    );
+                }
+            }
+        }
+        // A long id at 34 px would run past the panel: smaller then (an id has no spaces to
+        // wrap at).
+        let id_size = if f.text_w(atlas, &request.id, 34.0) > 700.0 {
+            22.0
+        } else {
+            34.0
+        };
+        let tx = 480.0;
+        let mut y = 184.0;
+        let mut text = |s: &str, size: f32, color: u32| {
+            for l in f.wrap(atlas, s, size, 700.0, 2) {
+                f.text(atlas, batch, &l, tx, y, size, color);
+                y += size + 9.0;
+            }
+        };
+        text("Scan with your phone, or go to", 15.0, MUTED);
+        text(
+            "github.com/UncHayweird/SunsetUWP/issues/new/choose",
+            22.0,
+            CYAN,
+        );
+        text("and pick \"Install a native mod\". Mod id:", 15.0, MUTED);
+        text(&request.id, id_size, SUN);
+        y += 8.0;
+        let mut text = |s: &str| {
+            for l in f.wrap(atlas, s, 14.0, 700.0, 2) {
+                f.text(atlas, batch, &l, tx, y, 14.0, TEXT);
+                y += 22.0;
+            }
+        };
+        text("1. Submit the request (signed in as the owner).");
+        text("2. When the build is done, install it as an update in the Device Portal.");
+        text(&format!(
+            "3. Start Sunset: it offers a new instance with {} on.",
+            request.name
+        ));
+        let close = [tx, y + 14.0, 180.0, 40.0];
+        self.button(
+            f,
+            atlas,
+            batch,
+            cursor,
+            Hit::CloseRequest,
+            "CLOSE",
+            close,
+            ButtonStyle::Outline,
+        );
     }
 
     /// The PLAY tab's account card, right of the instance's: signed out, signing in (the code to
@@ -1640,8 +1973,13 @@ impl Launcher {
             ),
             Status::Ready => ("Can run".to_owned(), GOOD),
             Status::Blocked(why) => (why.clone(), DUSK),
+            Status::BuiltIn if c.edits_game => (
+                "Built into this build. It changes the game itself, so it is on in every instance"
+                    .to_owned(),
+                GOOD,
+            ),
             Status::BuiltIn => (
-                "Built into this build: always on, in every instance".to_owned(),
+                "Built into this build: switch it on or off for this instance".to_owned(),
                 GOOD,
             ),
         };
@@ -1652,7 +1990,12 @@ impl Launcher {
         }
         // The switch, or why there is none.
         let sw = [x + w - 150.0, y + (h - 32.0) / 2.0, 60.0, 32.0];
-        if c.status != Status::BuiltIn && (c.on || c.can_turn_on()) {
+        let switch = if c.status == Status::BuiltIn {
+            c.can_switch_built_in()
+        } else {
+            c.on || c.can_turn_on()
+        };
+        if switch {
             let label = format!("{} {}", c.name, if c.on { "on" } else { "off" });
             let hit_rect = [sw[0] - 10.0, y, 160.0, h];
             let hovered = self.control(
@@ -1688,7 +2031,24 @@ impl Launcher {
                 TEXT,
             );
         } else if c.status == Status::BuiltIn {
-            f.text(atlas, batch, "BUILT IN", sw[0], sw[1] + 10.0, 13.0, GOOD);
+            f.text(
+                atlas,
+                batch,
+                "ON IN EVERY",
+                sw[0] - 30.0,
+                sw[1] + 2.0,
+                13.0,
+                GOOD,
+            );
+            f.text(
+                atlas,
+                batch,
+                "INSTANCE",
+                sw[0] - 30.0,
+                sw[1] + 18.0,
+                13.0,
+                GOOD,
+            );
         } else {
             f.text(atlas, batch, "CAN'T RUN", sw[0], sw[1] + 10.0, 13.0, DUSK);
         }
@@ -1988,6 +2348,11 @@ impl Launcher {
         batch: &mut HudBatch,
         cursor: (f32, f32),
     ) {
+        // The QR code alone, so the controller reaches only CLOSE.
+        if let Some(request) = &*self.request.borrow() {
+            self.request_card(f, atlas, batch, cursor, request);
+            return;
+        }
         let browse = self.browse.borrow();
         let section = self.section.get();
         let line = if browse.index.is_some() {
@@ -2034,7 +2399,7 @@ impl Launcher {
         } else if browse.index.is_some() {
             let about = match section {
                 Section::Mods => {
-                    "Content mods only: code mods need a PC or a Sunset build of their own."
+                    "Code mods: INSTALL asks for a Sunset build with the mod built in."
                 }
                 Section::ResourcePacks => {
                     "After PLAY, turn them on in the game's options (Resource Packs)."
@@ -2099,7 +2464,32 @@ impl Launcher {
                 f.text(atlas, batch, summary, x + 16.0, ry + 34.0, 12.0, MUTED);
             }
             let rect = [x + w - 196.0, ry + (h - 36.0) / 2.0, 180.0, 36.0];
-            if installing == Some(l.name.as_str()) {
+            let native = browse.native.get(i) == Some(&true);
+            if native && browse.built_in.get(i) == Some(&true) {
+                f.text(
+                    atlas,
+                    batch,
+                    "BUILT IN",
+                    rect[0] + 44.0,
+                    rect[1] + 11.0,
+                    14.0,
+                    GOOD,
+                );
+            } else if native {
+                if !busy {
+                    let hit = Hit::RequestBuild(i);
+                    self.button(
+                        f,
+                        atlas,
+                        batch,
+                        cursor,
+                        hit,
+                        "INSTALL",
+                        rect,
+                        ButtonStyle::Solid,
+                    );
+                }
+            } else if installing == Some(l.name.as_str()) {
                 f.text(
                     atlas,
                     batch,
@@ -2147,6 +2537,16 @@ enum ButtonStyle {
     Solid,
     Outline,
     Danger,
+}
+
+/// The ids of the native mods built into this build, from `checks`; with `switchable`, only
+/// those an instance can switch off.
+fn built_ids(checks: &[ModCheck], switchable: bool) -> Vec<String> {
+    checks
+        .iter()
+        .filter(|c| c.status == Status::BuiltIn && (!switchable || c.can_switch_built_in()))
+        .map(|c| c.id.clone())
+        .collect()
 }
 
 fn worker(name: &str, work: impl FnOnce() + Send + 'static) {
