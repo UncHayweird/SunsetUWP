@@ -485,6 +485,12 @@ fn check_volume(file: &File) -> io::Result<()> {
             "volume does not enforce persistent Windows ACLs",
         ));
     }
+    // The Xbox port (Sunset): the console refuses volume GUID names for the app's folders, and
+    // the cache is always in LocalState, on the console's own drive: the ACL check above is
+    // the one that matters there.
+    if cfg!(target_vendor = "uwp") {
+        return Ok(());
+    }
 
     let mut name = vec![0u16; 256];
     loop {
@@ -522,6 +528,28 @@ fn check_volume(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// `err` with the step of [`prepare_folder`] that failed, on the Xbox port (Sunset), whose log
+/// otherwise shows only "Access is denied"; elsewhere `err` as it is.
+fn step(what: &str, err: io::Error) -> io::Error {
+    if cfg!(target_vendor = "uwp") {
+        io::Error::new(err.kind(), format!("{what}: {err}"))
+    } else {
+        err
+    }
+}
+
+/// `parent`'s real path. The Xbox port (Sunset): the console refuses the real-path lookup in
+/// the app's own folders, so there the absolute path stands in; LocalState has no links.
+fn real_parent(parent: &Path) -> io::Result<PathBuf> {
+    match parent.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(_) if cfg!(target_vendor = "uwp") => {
+            std::path::absolute(parent).map_err(|e| step("finding its parent folder", e))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn open_directory(path: &Path, access: u32) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(access)
@@ -536,25 +564,27 @@ pub(super) struct Folder {
 
 pub(super) fn prepare_folder(root: &Path) -> io::Result<Folder> {
     let (parent, leaf) = parent_and_leaf(root)?;
-    fs::create_dir_all(parent)?;
-    let root = parent.canonicalize()?.join(leaf);
+    fs::create_dir_all(parent).map_err(|e| step("making its parent folder", e))?;
+    let root = real_parent(parent)?.join(leaf);
     let name = wide(root.as_os_str())?;
-    let user = ProcessUser::get()?;
+    let user = ProcessUser::get().map_err(|e| step("reading the app's user", e))?;
     let private = Descriptor::private(&user, true)?;
     // SAFETY: the name is NUL-terminated and private outlives its SECURITY_ATTRIBUTES.
     if unsafe { CreateDirectoryW(name.as_ptr(), &private.attributes()) } == 0 {
         let why = io::Error::last_os_error();
         if why.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
-            return Err(why);
+            return Err(step("making the folder", why));
         }
     }
 
     let access = READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_TRAVERSE;
-    let folder = open_directory(&root, access)?;
-    check_directory(&folder)?;
-    check_volume(&folder)?;
-    let descriptor = Descriptor::read(&folder)?;
-    descriptor.check(&user)?;
+    let folder = open_directory(&root, access).map_err(|e| step("opening the folder", e))?;
+    check_directory(&folder).map_err(|e| step("checking the folder", e))?;
+    check_volume(&folder).map_err(|e| step("checking its volume", e))?;
+    let descriptor = Descriptor::read(&folder).map_err(|e| step("reading its permissions", e))?;
+    descriptor
+        .check(&user)
+        .map_err(|e| step("checking its permissions", e))?;
     if !descriptor.protected()? {
         // MAXIMUM_ALLOWED suppresses SetSecurityInfo propagation to existing children.
         // Repairing a folder must not make any previously writable artifact appear trusted.

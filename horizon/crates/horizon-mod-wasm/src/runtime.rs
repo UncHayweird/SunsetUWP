@@ -1081,10 +1081,15 @@ impl WasmMod {
                 "host_reply" => Some(Extern::Func(Func::wrap(store, host_reply))),
                 name => {
                     let key = crate::calls::key(name);
-                    if matches!(
-                        key,
-                        "ClientHost::clipboard_text" | "ClientHost::set_clipboard_text"
-                    ) {
+                    // The Xbox port (Sunset): the console has no clipboard, and the host
+                    // already answers these calls with nothing copied (no text, `false`), so a
+                    // mod built with the older SDK loads rather than being refused.
+                    if !cfg!(target_vendor = "uwp")
+                        && matches!(
+                            key,
+                            "ClientHost::clipboard_text" | "ClientHost::set_clipboard_text"
+                        )
+                    {
                         // Refuse Wasm binaries that import the clipboard calls (older SDK widgets'
                         // Cut ignores `set_clipboard_text`'s result and deletes the selection).
                         // The current SDK has neither call on wasm, so a rebuild drops them.
