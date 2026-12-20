@@ -286,6 +286,7 @@ pub(super) async fn open_adapter(
     // On DX12 the raw device, cloned now: the callback runs inside wgpu's `lose()`, so it
     // must not call back into wgpu to get it.
     #[cfg(windows)]
+    #[allow(unsafe_code)]
     let raw_dx12 = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
         .map(|device| device.raw_device().clone());
     device.set_device_lost_callback(move |reason, message| {

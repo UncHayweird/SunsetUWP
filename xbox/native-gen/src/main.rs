@@ -148,6 +148,9 @@ fn main() {
             &mut held,
         );
         originals.extend(edits);
+        // The check adds the mods to Horizon's lock file: put it back with the rest, or a build
+        // left with no mods (run with --locked) can't start.
+        remember(&mut originals, root.join("horizon/Cargo.lock"));
         replaced = copied;
         if retry {
             restore(originals);

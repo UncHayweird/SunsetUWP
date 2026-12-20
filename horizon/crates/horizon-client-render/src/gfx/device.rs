@@ -214,6 +214,7 @@ fn adapter_memory(adapter: &wgpu::Adapter) -> Option<String> {
     #[cfg(windows)]
     {
         // Safety: read-only access to the adapter wgpu keeps alive while the guard lives.
+        #[allow(unsafe_code)]
         let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() }?;
         wgpu::hal::dx12::dred::adapter_memory(&hal)
     }
