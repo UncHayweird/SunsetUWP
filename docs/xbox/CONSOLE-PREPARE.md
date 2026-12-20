@@ -102,6 +102,10 @@ back to them, move that folder back to `LocalState\resources`.
   it at the next start. If `resources` holds files but no manifest, Sunset leaves it alone and
   says so at once, before the sign-in or any download.
 
+**Series S / graphics problems.** If the setup screen loses the graphics device in its first
+frames, Sunset restarts itself with safe graphics, and shows a "couldn't draw" screen if even
+those fail: see [SERIES-S.md](SERIES-S.md), which also says how to clear it.
+
 PREPARE TEST is unchanged. Once first start has made `LocalState\resources`, PREPARE TEST compares a
 fresh run with those files.
 

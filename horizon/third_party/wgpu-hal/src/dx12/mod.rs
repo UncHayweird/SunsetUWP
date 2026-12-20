@@ -86,6 +86,7 @@ mod descriptor;
 mod device;
 mod device_creation;
 pub mod disk_cache;
+pub mod dred;
 mod instance;
 mod pipeline_desc;
 mod pso_cache;
@@ -275,6 +276,28 @@ impl D3D12Lib {
         res.into_device_result("GetDebugInterface")?;
 
         result__.ok_or(crate::DeviceError::Unexpected).map(Some)
+    }
+
+    /// The DRED settings interface from `D3D12GetDebugInterface` (console port: see
+    /// [`dred::enable`]). Errors carry the HRESULT; a missing export is `E_NOTIMPL`.
+    fn dred_settings(
+        &self,
+    ) -> Result<Direct3D12::ID3D12DeviceRemovedExtendedDataSettings, windows_core::HRESULT> {
+        type Fun = extern "system" fn(
+            riid: *const windows_core::GUID,
+            ppvdebug: *mut *mut ffi::c_void,
+        ) -> windows_core::HRESULT;
+        let func: libloading::Symbol<Fun> =
+            unsafe { self.lib.get(c"D3D12GetDebugInterface".to_bytes()) }
+                .map_err(|_| Foundation::E_NOTIMPL)?;
+        let mut result__: Option<Direct3D12::ID3D12DeviceRemovedExtendedDataSettings> = None;
+        (func)(
+            &Direct3D12::ID3D12DeviceRemovedExtendedDataSettings::IID,
+            <*mut _>::cast(&mut result__),
+        )
+        .ok()
+        .map_err(|e| e.code())?;
+        result__.ok_or(Foundation::E_NOINTERFACE)
     }
 
     /// Calls D3D12GetInterface to obtain a COM interface by CLSID and IID.

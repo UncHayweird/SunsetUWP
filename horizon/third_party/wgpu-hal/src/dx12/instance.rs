@@ -26,6 +26,9 @@ impl crate::Instance for super::Instance {
 
         device_factory.enable_debug_layer(&lib_main, desc.flags);
 
+        // Console port: DRED must be on before adapter enumeration creates a device.
+        super::dred::enable(&lib_main, &device_factory);
+
         let (lib_dxgi, factory) = auxil::dxgi::factory::create_factory(desc.flags)?;
 
         // Create IDXGIFactoryMedia

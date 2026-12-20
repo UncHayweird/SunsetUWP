@@ -379,8 +379,11 @@ fn pointer_event(args: &PointerEventArgs, kind: PointerKind) -> Option<Raw> {
 
 pub(super) fn monitor() -> MonitorHandle {
     let mut monitor = MonitorHandle { size: (1920, 1080), refresh_rate_millihertz: None, bit_depth: 24 };
-    if let Ok(mode) = HdmiDisplayInformation::GetForCurrentView().and_then(|hdmi| hdmi.GetCurrentDisplayMode())
-    {
+    let hdmi = HdmiDisplayInformation::GetForCurrentView();
+    if let Ok(hdmi) = &hdmi {
+        super::display_mode::read_hdr(hdmi);
+    }
+    if let Ok(mode) = hdmi.and_then(|hdmi| hdmi.GetCurrentDisplayMode()) {
         if let (Ok(width), Ok(height)) =
             (mode.ResolutionWidthInRawPixels(), mode.ResolutionHeightInRawPixels())
         {

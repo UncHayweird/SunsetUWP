@@ -15,6 +15,7 @@
 //! - [`restart`]: start the game again, as mods are read only at start-up.
 //! - [`account`]: Microsoft sign-in, kept sealed, and the session PLAY hands the game.
 //! - [`first_start`]: on a console with no game files, make them (Java builds only).
+//! - [`safe_graphics`]: after an early graphics device loss, restart with safe graphics.
 pub mod account;
 pub mod first_start;
 pub mod instances;
@@ -25,6 +26,7 @@ pub mod mojang;
 pub mod packs;
 pub mod probe;
 pub mod registry;
+pub mod safe_graphics;
 
 use horizon_mod_package::{
     Package,

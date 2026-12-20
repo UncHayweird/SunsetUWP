@@ -678,6 +678,7 @@ mod in_flight;
 mod material_animate;
 #[cfg(test)]
 mod material_animation_tests;
+pub mod safe_renderer;
 pub mod safe_start;
 pub use hdr::{Calibration as HdrCalibration, Output as HdrOutput};
 pub use output::{DisplayReading, EffectiveOutput, FrameConfiguration, FrameRequest};
@@ -3067,7 +3068,26 @@ impl Renderer {
         };
         let (config, present_modes, hdr_output) = if let Some((config, caps)) = configured {
             let hdr_output = hdr::output(&caps);
+            // On the console the swapchain offers HDR10 on every display; a display that
+            // can't take it leaves HDR unavailable in the settings.
+            #[cfg(target_vendor = "uwp")]
+            let display_hdr = winit::platform::windows::display_hdr();
+            #[cfg(target_vendor = "uwp")]
+            let hdr_output = hdr_output.filter(|_| display_hdr.is_none_or(|d| d.capable));
             if previous.is_none() {
+                #[cfg(target_vendor = "uwp")]
+                log::info!(
+                    "Horizon renderer: HDR: the swapchain can present {}; the display reports \
+                     HDR10 {}{}",
+                    hdr::output(&caps).map_or("SDR only", hdr::Output::name),
+                    match display_hdr {
+                        Some(d) if d.capable => "supported",
+                        Some(_) => "unsupported",
+                        None => "unknown",
+                    },
+                    if display_hdr.is_some_and(|d| d.active) { " (in HDR now)" } else { "" }
+                );
+                #[cfg(not(target_vendor = "uwp"))]
                 log::info!(
                     "Horizon renderer: HDR output {}",
                     hdr_output.map_or("not offered by this display", hdr::Output::name)
@@ -17554,6 +17574,10 @@ impl DisplayReading {
         let hdr = macos_hdr(info);
         #[cfg(not(target_os = "macos"))]
         let hdr = info.coarse.and_then(|coarse| coarse.high_dynamic_range);
+        // On the console DXGI has no output to ask: the HDMI modes say whether the display
+        // takes HDR10 (`winit::platform::windows::display_hdr`).
+        #[cfg(target_vendor = "uwp")]
+        let hdr = winit::platform::windows::display_hdr().map(|d| d.capable).or(hdr);
         Self {
             luminance: os_reported(info),
             primaries: os_primaries(info),

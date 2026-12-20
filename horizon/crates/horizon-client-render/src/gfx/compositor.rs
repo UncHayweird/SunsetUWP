@@ -95,7 +95,12 @@ impl Compositor {
             device: device.clone(),
             queue: queue.clone(),
             config,
-            present_modes: caps.present_modes,
+            // Safe graphics (unofficial Xbox port): VSync off keeps Fifo too (`safe_renderer`).
+            present_modes: if super::safe_renderer::fifo_only() {
+                vec![wgpu::PresentMode::Fifo]
+            } else {
+                caps.present_modes
+            },
             suspended: !super::drawable_size(size[0], size[1], max),
         })
     }

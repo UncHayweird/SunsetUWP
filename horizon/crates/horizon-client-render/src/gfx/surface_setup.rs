@@ -38,6 +38,12 @@ pub(super) fn set_up_surface(
     keep_mode: Option<wgpu::PresentMode>,
     log_step: bool,
 ) -> std::result::Result<(wgpu::SurfaceConfiguration, wgpu::SurfaceCapabilities), String> {
+    let mut caps = caps;
+    // Safe graphics (unofficial Xbox port): Fifo, 2 frames ahead, and no other mode for VSync
+    // or the present-mode setting to pick later (`safe_renderer`).
+    if super::safe_renderer::fifo_only() {
+        caps.present_modes = vec![wgpu::PresentMode::Fifo];
+    }
     let max_side = device.limits().max_texture_dimension_2d;
     let mut config = surface
         .get_default_config(
@@ -206,7 +212,8 @@ pub(super) async fn open_adapter(
     }
     describe_adapter(adapter);
     let info = adapter.get_info();
-    let limits = adapter.limits();
+    // Safe graphics (unofficial Xbox port) caps the large limits; layers stay the adapter's.
+    let limits = super::safe_renderer::limits(adapter.limits());
     if let Err(e) = check_layers(adapter, needs.layers) {
         return Err(AdapterFailure::Failed(format!("{name}: {e}")));
     }
@@ -235,6 +242,10 @@ pub(super) async fn open_adapter(
                 | wgpu::Features::CLEAR_TEXTURE
                 | wgpu::Features::TEXTURE_ATOMIC
                 | wgpu::Features::FLOAT32_FILTERABLE));
+    // Safe graphics (unofficial Xbox port): no timestamps, count draws, texture atomics,
+    // subgroups or mappable primary buffers (`safe_renderer`).
+    super::safe_renderer::log_once();
+    let features = super::safe_renderer::features(features);
     let driver = format!("{} {}", info.driver, info.driver_info);
     startup_step(format_args!(
         "requesting the device (driver {}) with features [{features}] and the adapter's \
@@ -272,12 +283,24 @@ pub(super) async fn open_adapter(
     };
     let device_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lost = device_lost.clone();
+    // On DX12 the raw device, cloned now: the callback runs inside wgpu's `lose()`, so it
+    // must not call back into wgpu to get it.
+    #[cfg(windows)]
+    let raw_dx12 = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
+        .map(|device| device.raw_device().clone());
     device.set_device_lost_callback(move |reason, message| {
         // A device destroyed on purpose was not lost.
         if reason == wgpu::DeviceLostReason::Destroyed {
             return;
         }
         log::warn!("Horizon renderer: the graphics device was lost ({reason:?}: {message})");
+        // Why D3D12 removed it: the reason, unfinished command lists and page fault.
+        #[cfg(windows)]
+        if let Some(raw) = &raw_dx12 {
+            for line in wgpu::hal::dx12::dred::report(raw, "the device-lost callback") {
+                log::warn!("Horizon renderer: {line}");
+            }
+        }
         lost.store(true, std::sync::atomic::Ordering::Relaxed);
     });
     let configured = match (surface, caps) {

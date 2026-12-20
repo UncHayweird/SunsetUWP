@@ -290,9 +290,15 @@ impl EffectiveOutput {
 }
 
 fn requests_hdr(mode: HdrMode, offered: bool, system: Option<bool>) -> bool {
+    // Safe graphics (`safe_renderer`) keeps HDR off.
+    if super::safe_renderer::hdr_off() {
+        return false;
+    }
     match mode {
         HdrMode::Off => false,
-        HdrMode::On => true,
+        // On the console the swapchain offers HDR10 on every display: On asks for it only
+        // where the display doesn't say it can't take HDR10.
+        HdrMode::On => !cfg!(target_vendor = "uwp") || system != Some(false),
         HdrMode::Auto => offered && system == Some(true),
     }
 }

@@ -15,7 +15,9 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use windows::Graphics::Display::Core::{HdmiDisplayInformation, HdmiDisplayMode};
+use windows::Graphics::Display::Core::{
+    HdmiDisplayColorSpace, HdmiDisplayInformation, HdmiDisplayMode,
+};
 use windows_future::{AsyncStatus, IAsyncOperation};
 
 use super::diagnostics;
@@ -31,6 +33,8 @@ struct Mode {
     color_space: i32,
     encoding: i32,
     stereo: bool,
+    /// The mode takes SMPTE ST 2084 (PQ), i.e. HDR10.
+    hdr10: bool,
 }
 
 impl Mode {
@@ -43,6 +47,7 @@ impl Mode {
             color_space: mode.ColorSpace()?.0,
             encoding: mode.PixelEncoding()?.0,
             stereo: mode.StereoEnabled()?,
+            hdr10: mode.IsSmpte2084Supported().unwrap_or(false),
         })
     }
 
@@ -76,11 +81,12 @@ impl fmt::Display for Mode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}x{} at {} Hz, {} bits",
+            "{}x{} at {} Hz, {} bits, colour space {}",
             self.width,
             self.height,
             Rate(self.millihertz),
-            self.bits
+            self.bits,
+            color_space_name(self.color_space)
         )
     }
 }
@@ -142,6 +148,41 @@ impl Fastest {
     }
 }
 
+/// The HDMI colour space's name for the log.
+fn color_space_name(space: i32) -> String {
+    match space {
+        0 => "RgbLimited".into(),
+        1 => "RgbFull".into(),
+        2 => "BT2020".into(),
+        3 => "BT709".into(),
+        other => format!("{other}"),
+    }
+}
+
+/// Reads the display's HDR10 ability into `DISPLAY_HDR` (for
+/// `winit::platform::windows::display_hdr`): capable if a supported mode at the current
+/// resolution takes SMPTE ST 2084, active if the current mode is BT.2020 with at least 30 bits
+/// per pixel. On the CoreWindow's thread.
+pub(super) fn read_hdr(hdmi: &HdmiDisplayInformation) {
+    let read = || -> windows_core::Result<(bool, bool)> {
+        let current = Mode::of(&hdmi.GetCurrentDisplayMode()?)?;
+        let mut capable = current.hdr10;
+        for mode in hdmi.GetSupportedDisplayModes()? {
+            let Ok(m) = Mode::of(&mode) else { continue };
+            if (m.width, m.height) == (current.width, current.height) && m.hdr10 {
+                capable = true;
+                break;
+            }
+        }
+        let active = current.color_space == HdmiDisplayColorSpace::BT2020.0 && current.bits >= 30;
+        Ok((capable, active))
+    };
+    if let Ok((capable, active)) = read() {
+        let bits = 1 | if capable { 2 } else { 0 } | if active { 4 } else { 0 };
+        super::DISPLAY_HDR.store(bits, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Asks for the fastest mode at the current resolution if it is faster than the current one.
 /// `list` also logs every mode offered.
 fn request(list: bool) -> windows_core::Result<Option<(IAsyncOperation<bool>, Mode)>> {
@@ -166,7 +207,16 @@ fn request(list: bool) -> windows_core::Result<Option<(IAsyncOperation<bool>, Mo
             .rev()
             .map(|&(w, h, mhz)| format!("{w}x{h} at {} Hz", Rate(mhz)))
             .collect();
-        diagnostics::line(format_args!("display: now {current}; offered: {}", modes.join(", ")));
+        let hdr = match super::display_hdr() {
+            Some((true, true)) => "yes (in HDR now)",
+            Some((true, false)) => "yes",
+            Some((false, _)) => "no",
+            None => "unknown",
+        };
+        diagnostics::line(format_args!(
+            "display: now {current}; HDR10 offered by the display: {hdr}; offered: {}",
+            modes.join(", ")
+        ));
     }
 
     let Some((fastest, mode)) = best else { return Ok(None) };

@@ -4,6 +4,7 @@
 //! restarts to use them. Set up like `no_resources`: its own winit loop, the bundled fonts.
 use super::*;
 use horizon_client::sunset_first_start::FirstStart;
+use horizon_client::sunset_safe_graphics::{self as safe_graphics, Action as Lost};
 use winit::event::MouseButton;
 
 struct Setup {
@@ -18,6 +19,15 @@ struct Setup {
     error: Option<Box<dyn std::error::Error>>,
     /// The last redraw asked for while the screen changes by itself.
     last_redraw: Instant,
+    /// Frames presented this run, and when the first was, for `sunset_safe_graphics`'s
+    /// early-loss rule: this window draws only when something changes, so its frames come
+    /// slowly and time counts too.
+    presented: u64,
+    first_presented: Option<Instant>,
+    /// A renderer was rebuilt after a device loss: a second loss draws nothing more.
+    rebuilt: bool,
+    /// The message box for a window that can't draw was shown.
+    told: bool,
     /// The controllers: A goes on, B stops or quits.
     #[cfg(all(target_vendor = "uwp", feature = "controllers"))]
     pads: Option<gilrs::Gilrs>,
@@ -47,6 +57,10 @@ pub(super) fn show(looked_in: &std::path::Path, settings: &Settings) -> Result<(
         settings: settings.clone(),
         error: None,
         last_redraw: Instant::now(),
+        presented: 0,
+        first_presented: None,
+        rebuilt: false,
+        told: false,
         #[cfg(all(target_vendor = "uwp", feature = "controllers"))]
         pads: gilrs::Gilrs::new()
             .map_err(|e| log::warn!("Horizon: controllers are unavailable: {e}"))
@@ -81,21 +95,106 @@ impl Setup {
     }
 
     fn draw(&mut self) {
+        if self.renderer.as_ref().is_some_and(Renderer::device_lost) {
+            self.device_lost("lost before the frame", true);
+            return;
+        }
         let mut batch = HudBatch::new(self.size(), self.settings.gui_scale_inputs());
         self.with_ui(&mut batch, |ui| self.screen.draw(ui));
         let Some(renderer) = &mut self.renderer else {
             return;
         };
-        match renderer.render(&loading_frame(&batch)) {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(e) => log::warn!("Horizon: frame failed: {e}"),
+        let failed = match renderer.render(&loading_frame(&batch)) {
+            Ok(true) => {
+                self.presented += 1;
+                self.first_presented.get_or_insert_with(Instant::now);
+                if safe_graphics::simulated_loss(self.presented) {
+                    self.device_lost("simulated by HORIZON_SIMULATE_DEVICE_LOSS", false);
+                }
+                return;
+            }
+            Ok(false) => None,
+            Err(e) => {
+                log::warn!("Horizon: frame failed: {e}");
+                Some(e.to_string())
+            }
+        };
+        // Asking for frames from a lost device again and again was the endless purple screen.
+        if renderer.device_lost() {
+            self.device_lost(failed.as_deref().unwrap_or("lost during the frame"), true);
+            return;
         }
         // The frame was not shown (the first one often isn't): the glyphs it
         // rasterized never reached the atlas, so draw them again next frame.
         horizon_client::ui_theme::reset_atlas();
         if let Some(window) = &self.window {
             window.request_redraw();
+        }
+    }
+
+    /// The window's renderer for `window`.
+    fn open_renderer(&self, window: Arc<Window>) -> Result<Renderer> {
+        loading_renderer(
+            window,
+            false,
+            Some(&self.gui.atlas),
+            Some(&self.gui.panorama),
+            None,
+            self.api,
+            false,
+            horizon_client::graphics::RayTracingMode::Auto,
+        )
+    }
+
+    /// The graphics device was lost (`real`), or a test said so: `sunset_safe_graphics` restarts
+    /// into safe graphics or says even those failed, and the screen shows which. A lost device
+    /// draws nothing more, so one new renderer shows it; when that can't be made, or loses its
+    /// device too, no more frames are asked for and a message box says what happened.
+    fn device_lost(&mut self, reason: &str, real: bool) {
+        let action = safe_graphics::on_device_lost(
+            safe_graphics::Stage::Setup,
+            self.presented,
+            Some(
+                self.first_presented
+                    .map_or(Duration::ZERO, |first| first.elapsed()),
+            ),
+            reason,
+        );
+        self.screen.graphics_lost(action);
+        if !real {
+            self.redraw();
+            return;
+        }
+        self.renderer = None;
+        let window = self.window.clone();
+        let rebuilt = match window {
+            Some(window) if !self.rebuilt => {
+                self.rebuilt = true;
+                log::warn!("Sunset setup: rebuilding the renderer after the graphics device loss");
+                self.open_renderer(window)
+                    .map_err(|e| log::warn!("Sunset setup: no new renderer: {e}"))
+                    .ok()
+            }
+            _ => None,
+        };
+        match rebuilt {
+            Some(renderer) => {
+                self.renderer = Some(renderer);
+                self.redraw();
+            }
+            None if action == Lost::ShowFailure => self.tell(safe_graphics::FAILURE_TEXT),
+            None if action == Lost::Recover => self.tell(safe_graphics::LOST_TEXT),
+            // Restarting: the system ends this run soon; a refusal is told in `about_to_wait`.
+            None => {}
+        }
+    }
+
+    /// The message box `text`, once, for a window that can't draw.
+    fn tell(&mut self, text: &str) {
+        if !self.told {
+            self.told = true;
+            log::warn!("Sunset setup: nothing can be drawn; showing a message box");
+            safe_graphics::show_message(text);
         }
     }
 
@@ -130,16 +229,7 @@ impl ApplicationHandler for Setup {
             .map_err(Into::into)
             .and_then(|window| {
                 let window = Arc::new(window);
-                let renderer = loading_renderer(
-                    window.clone(),
-                    false,
-                    Some(&self.gui.atlas),
-                    Some(&self.gui.panorama),
-                    None,
-                    self.api,
-                    false,
-                    horizon_client::graphics::RayTracingMode::Auto,
-                )?;
+                let renderer = self.open_renderer(window.clone())?;
                 Ok((window, renderer))
             });
         match made {
@@ -206,6 +296,10 @@ impl ApplicationHandler for Setup {
         if self.screen.quits() {
             event_loop.exit();
             return;
+        }
+        // The restart into safe graphics was refused and nothing can be drawn to say so.
+        if self.renderer.is_none() && self.window.is_some() && self.screen.restart_refused() {
+            self.tell(safe_graphics::REFUSED_TEXT);
         }
         // The countdown and the progress change by themselves; a stage that ended changes the
         // screen too.

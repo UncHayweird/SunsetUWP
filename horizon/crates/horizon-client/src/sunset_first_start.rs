@@ -25,6 +25,8 @@ pub enum Action {
     SignIn,
     CancelSignIn,
     TryAgain,
+    /// Clear safe graphics and restart (`sunset_safe_graphics`).
+    NormalGraphics,
     Quit,
 }
 
@@ -35,12 +37,16 @@ impl Action {
             Action::SignIn => "(A) SIGN IN",
             Action::CancelSignIn => "(B) CANCEL",
             Action::TryAgain => "(A) TRY AGAIN",
+            Action::NormalGraphics => "(A) TRY NORMAL GRAPHICS",
             Action::Quit => "(B) QUIT",
         }
     }
 
     fn primary(self) -> bool {
-        matches!(self, Action::SignIn | Action::TryAgain)
+        matches!(
+            self,
+            Action::SignIn | Action::TryAgain | Action::NormalGraphics
+        )
     }
 }
 
@@ -72,6 +78,16 @@ enum Stage {
         refused: bool,
     },
     Failed(String),
+    /// The graphics device was lost early; the app is restarting into safe graphics, unless the
+    /// system `refused`.
+    GraphicsRestarting {
+        refused: bool,
+    },
+    /// The graphics device was lost early even with safe graphics; `note` says why TRY NORMAL
+    /// GRAPHICS didn't work.
+    GraphicsFailed {
+        note: Option<String>,
+    },
 }
 
 /// One paragraph of the screen: its text and how it is drawn.
@@ -120,6 +136,11 @@ impl FirstStart {
         screen
     }
 
+    /// A restart into safe graphics was asked for and the system refused it.
+    pub fn restart_refused(&self) -> bool {
+        matches!(self.stage, Stage::GraphicsRestarting { refused: true })
+    }
+
     /// The player asked to quit.
     pub fn quits(&self) -> bool {
         self.quit
@@ -130,7 +151,10 @@ impl FirstStart {
     pub fn busy(&self) -> bool {
         matches!(
             self.stage,
-            Stage::Signing(_) | Stage::Working(_) | Stage::Restarting { .. }
+            Stage::Signing(_)
+                | Stage::Working(_)
+                | Stage::Restarting { .. }
+                | Stage::GraphicsRestarting { refused: false }
         )
     }
 
@@ -139,13 +163,13 @@ impl FirstStart {
         match &mut self.stage {
             Stage::Signing(_) => self.poll_sign_in(),
             Stage::Working(_) => self.poll_work(),
-            Stage::Restarting { refused, .. } => {
+            Stage::Restarting { refused, .. } | Stage::GraphicsRestarting { refused } => {
                 if let Some(why) = ::sunset_launcher::restart_failure() {
                     log::warn!("Sunset setup: no restart: {why}");
                     *refused = true;
                 }
             }
-            Stage::NoJava | Stage::SignedOut | Stage::Failed(_) => {}
+            Stage::NoJava | Stage::SignedOut | Stage::Failed(_) | Stage::GraphicsFailed { .. } => {}
         }
     }
 
@@ -186,7 +210,39 @@ impl FirstStart {
                 }
             }
             Action::TryAgain => self.try_again(),
+            Action::NormalGraphics => self.normal_graphics(),
             Action::Quit => self.quit = true,
+        }
+    }
+
+    /// The window lost its graphics device and `sunset_safe_graphics` answered `action`: the
+    /// screen says the app is restarting into safe graphics, or that even those failed. A late
+    /// loss, rebuilt in place, changes nothing.
+    pub fn graphics_lost(&mut self, action: crate::sunset_safe_graphics::Action) {
+        use crate::sunset_safe_graphics::Action as Lost;
+        match action {
+            Lost::Restarting => self.stage = Stage::GraphicsRestarting { refused: false },
+            Lost::ShowFailure => self.stage = Stage::GraphicsFailed { note: None },
+            Lost::Recover => {}
+        }
+    }
+
+    /// TRY NORMAL GRAPHICS: clears safe graphics and restarts.
+    fn normal_graphics(&mut self) {
+        if !matches!(self.stage, Stage::GraphicsFailed { .. }) {
+            return;
+        }
+        match crate::sunset_safe_graphics::clear_and_restart() {
+            Ok(()) => {
+                self.stage = Stage::Restarting {
+                    ready: false,
+                    refused: false,
+                }
+            }
+            Err(why) => {
+                log::warn!("Sunset setup: {why}");
+                self.stage = Stage::GraphicsFailed { note: Some(why) };
+            }
         }
     }
 
@@ -205,6 +261,9 @@ impl FirstStart {
                 }
             }
             Stage::Failed(_) => vec![Action::TryAgain, Action::Quit],
+            Stage::GraphicsRestarting { refused: true } => vec![Action::Quit],
+            Stage::GraphicsRestarting { refused: false } => Vec::new(),
+            Stage::GraphicsFailed { .. } => vec![Action::NormalGraphics, Action::Quit],
         }
     }
 
@@ -452,11 +511,32 @@ impl FirstStart {
                 blocks.push(body(why));
                 "The game files weren't made"
             }
+            Stage::GraphicsRestarting { refused } => {
+                blocks.push(body(if *refused {
+                    crate::sunset_safe_graphics::REFUSED_TEXT
+                } else {
+                    "Graphics problem. Restarting Sunset with safe graphics…"
+                }));
+                "Restarting"
+            }
+            Stage::GraphicsFailed { note } => {
+                blocks.push(body(crate::sunset_safe_graphics::FAILURE_TEXT));
+                if let Some(note) = note {
+                    blocks.push(Block {
+                        color: color::accent(),
+                        ..body(note)
+                    });
+                }
+                "Graphics problem"
+            }
         };
         if self.unkept && matches!(self.stage, Stage::Working(_) | Stage::Restarting { .. }) {
             blocks.push(muted(
                 "The console couldn't keep the sign-in. Sign in again after the restart.",
             ));
+        }
+        if matches!(self.stage, Stage::SignedOut) && crate::sunset_safe_graphics::safe() {
+            blocks.push(muted("Safe graphics is on."));
         }
         if let (Stage::SignedOut, Some(note)) = (&self.stage, &self.note) {
             blocks.push(Block {

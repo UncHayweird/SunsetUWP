@@ -7883,8 +7883,39 @@ impl Game<'_> {
     }
     /// Rebuild GPU-owned state after the backend reports device loss.
     fn recover_device(&mut self) -> Result<()> {
-        if !self.renderer.as_ref().is_some_and(Renderer::device_lost) {
+        // Unofficial Xbox port: `HORIZON_SIMULATE_DEVICE_LOSS` runs the fallback below without a
+        // real loss (`sunset_safe_graphics`).
+        let simulated = owns_device_loss_marker(&self.options)
+            && horizon_client::sunset_safe_graphics::simulated_loss(self.frames);
+        if !simulated && !self.renderer.as_ref().is_some_and(Renderer::device_lost) {
             return Ok(());
+        }
+        // Unofficial Xbox port: a loss in the first frames restarts the app into safe graphics,
+        // or, with those on already, says they failed too (`sunset_safe_graphics`); elsewhere,
+        // and for a later loss, it is `Recover`, the rebuild below.
+        if owns_device_loss_marker(&self.options) && !self.options.paced_by_split {
+            use horizon_client::sunset_safe_graphics::{self as safe_graphics, Action, Stage};
+            let reason = if simulated {
+                "simulated"
+            } else {
+                "lost during play"
+            };
+            match safe_graphics::on_device_lost(Stage::Game, self.frames, None, reason) {
+                // The system ends this run soon; until then frames fail quietly.
+                Action::Restarting if safe_graphics::restart_pending() => return Ok(()),
+                // Refused: say so (once) and rebuild, as for a late loss.
+                Action::Restarting => safe_graphics::show_message(safe_graphics::REFUSED_TEXT),
+                // Even safe graphics lost it early: no rebuild, whose second loss would end the
+                // run and close the message box before it could be read. Frames fail quietly.
+                Action::ShowFailure => {
+                    safe_graphics::show_message(safe_graphics::FAILURE_TEXT);
+                    return Ok(());
+                }
+                Action::Recover => {}
+            }
+            if simulated {
+                return Ok(());
+            }
         }
         self.abort_export(Some("the graphics device was lost".into()));
         // Split-screen compositors and guests share the device; rebuilding one

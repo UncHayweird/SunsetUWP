@@ -191,6 +191,16 @@ pub(crate) fn mouse_seen() -> bool {
     MOUSE_SEEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The display's HDR10 ability as last read (`display_mode::read_hdr`): 0 not read yet, else
+/// bit 0 set plus bit 1 for "capable" and bit 2 for "active".
+pub(crate) static DISPLAY_HDR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `winit::platform::windows::display_hdr`: (capable, active), or `None` before the first read.
+pub(crate) fn display_hdr() -> Option<(bool, bool)> {
+    let bits = DISPLAY_HDR.load(std::sync::atomic::Ordering::Relaxed);
+    (bits & 1 != 0).then_some((bits & 2 != 0, bits & 4 != 0))
+}
+
 /// `winit::platform::windows::stage`.
 pub(crate) fn stage(name: &'static str) {
     diagnostics::stage(name);

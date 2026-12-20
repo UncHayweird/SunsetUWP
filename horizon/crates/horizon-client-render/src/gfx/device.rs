@@ -167,11 +167,19 @@ pub fn gpu_kind(device_type: &str) -> &'static str {
 /// Logs the adapter and records it ([`adapter`]) for crash reports and telemetry.
 pub(crate) fn describe_adapter(adapter: &wgpu::Adapter) {
     let info = adapter.get_info();
+    // Ids and, on DX12, memory: the Series X and S report the same adapter name.
+    let memory = adapter_memory(adapter);
     log::info!(
-        "Horizon renderer: {} ({:?}, {:?})",
+        "Horizon renderer: {} ({:?}, {:?}), vendor {:#06x} device {:#06x}{}",
         info.name,
         info.backend,
-        info.device_type
+        info.device_type,
+        info.vendor,
+        info.device,
+        memory
+            .as_deref()
+            .map(|m| format!(", {m}"))
+            .unwrap_or_default()
     );
     *ADAPTER.lock().unwrap_or_else(|e| e.into_inner()) = Some(Adapter {
         name: info.name.clone(),
@@ -185,10 +193,35 @@ pub(crate) fn describe_adapter(adapter: &wgpu::Adapter) {
     crate::crash::set_detail(
         "Graphics Adapter",
         format!(
-            "{} ({:?}, {:?}), driver {} {}",
-            info.name, info.backend, info.device_type, info.driver, info.driver_info
+            "{} ({:?}, {:?}), vendor {:#06x} device {:#06x}, driver {} {}{}",
+            info.name,
+            info.backend,
+            info.device_type,
+            info.vendor,
+            info.device,
+            info.driver,
+            info.driver_info,
+            memory
+                .as_deref()
+                .map(|m| format!("; {m}"))
+                .unwrap_or_default()
         ),
     );
+}
+
+/// The adapter's subsystem id, revision and memory (sizes, budget, use), on DX12.
+fn adapter_memory(adapter: &wgpu::Adapter) -> Option<String> {
+    #[cfg(windows)]
+    {
+        // Safety: read-only access to the adapter wgpu keeps alive while the guard lives.
+        let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Dx12>() }?;
+        wgpu::hal::dx12::dred::adapter_memory(&hal)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = adapter;
+        None
+    }
 }
 /// Whether an adapter's texture arrays hold the block textures Horizon puts
 /// in one array: the arrays terrain.wgsl binds for them, and the layers per array.

@@ -78,6 +78,22 @@ pub fn mouse_seen() -> bool {
     crate::platform_impl::mouse_seen()
 }
 
+/// Unofficial Xbox port: what the console's display can do with HDR10, read from its HDMI modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayHdr {
+    /// A mode at the current resolution supports SMPTE ST 2084 (PQ): the display takes HDR10.
+    pub capable: bool,
+    /// The current mode is BT.2020 with at least 30 bits per pixel: the console is in HDR now.
+    pub active: bool,
+}
+
+/// Unofficial Xbox port: the display's HDR10 ability ([`DisplayHdr`]), read on the CoreWindow's
+/// thread when the event loop is made and each time the video mode changes. `None` if it
+/// couldn't be read (no HDMI display information).
+pub fn display_hdr() -> Option<DisplayHdr> {
+    crate::platform_impl::display_hdr().map(|(capable, active)| DisplayHdr { capable, active })
+}
+
 /// Unofficial Xbox port: names what the CoreWindow's thread is doing inside one of the app's
 /// handlers (`"presenting the frame"`), for the log's note about an event loop that stopped
 /// coming round. The loop names its own steps. Does nothing on another thread.

@@ -14,6 +14,8 @@
 //!   (`HORIZON_WORKER_THREADS`): an Xbox game sees 8 but gets 6;
 //! - sets the variables named in `environment.txt` in LocalState, if the player put one there
 //!   (one `NAME=value` a line), such as `HORIZON_TERRAIN_LATER=0`;
+//! - turns on safe graphics (`HORIZON_SAFE_RENDERER=1` and the like) while the marker an early
+//!   graphics device loss left in LocalState is there (`sunset-safe-graphics.txt`);
 //! - logs the app's memory use as it changes, and keeps the output of a run that stopped while it
 //!   was running (a crash, or the system ending a game over its memory) as `output-crashed.txt`.
 
@@ -55,6 +57,22 @@ const MANIFEST: &str = "horizon-resources.json";
 
 /// The file in LocalState whose `NAME=value` lines the host sets before the game starts.
 const ENVIRONMENT_FILE: &str = "environment.txt";
+
+/// The marker an early graphics device loss leaves in LocalState (the port's
+/// `sunset_launcher::safe_graphics::FILE`): `state=wanted|on|failed`, then `reason=`, `stage=`,
+/// `frames=`, `build=` lines.
+const SAFE_GRAPHICS_FILE: &str = "sunset-safe-graphics.txt";
+/// The note written when even safe graphics couldn't draw (`safe_graphics::FAILED_FILE`).
+const GRAPHICS_FAILED_FILE: &str = "sunset-graphics-failed.txt";
+/// What safe graphics switches on, before `environment.txt`, which can change any of them:
+/// the renderer's safe set (no GPU timer, Fifo, capped limits, HDR off), no GPU culling, the
+/// terrain pipelines built before the first frame, and no early frame.
+const SAFE_GRAPHICS_SWITCHES: [(&str, &str); 4] = [
+    ("HORIZON_SAFE_RENDERER", "1"),
+    ("HORIZON_GPU_CULL", "0"),
+    ("HORIZON_TERRAIN_LATER", "0"),
+    ("HORIZON_EARLY_FRAME", "0"),
+];
 
 /// The file in LocalState that says how far this run got: [`RUNNING`] while it runs, then how it
 /// ended. A run that stops while it still says [`RUNNING`] crashed or was ended by the system,
@@ -269,6 +287,8 @@ pub fn run(game: impl FnOnce(&Folders) + Send + 'static) -> ! {
         }
         None => {}
     }
+    // SAFETY: still no other thread.
+    unsafe { apply_safe_graphics(&folders) };
     // SAFETY: still no other thread.
     unsafe { set_environment_from_file(&folders) };
     if !resources.join(MANIFEST).is_file() {
@@ -821,6 +841,77 @@ unsafe fn set_environment_from_file(folders: &Folders) {
         // SAFETY: the caller guarantees no other thread uses the environment now.
         unsafe { std::env::set_var(name, value) };
     }
+}
+
+/// Turns safe graphics on for this run while the marker in LocalState asks for it, and turns a
+/// `wanted` marker into `on`: it stays on until cleared. `SUNSET_SAFE_GRAPHICS=0` in
+/// `environment.txt` clears it instead (the marker is removed, nothing set);
+/// `SUNSET_SAFE_GRAPHICS=1` there turns it on without a marker. Sets `SUNSET_SAFE_GRAPHICS` to
+/// `1`, or `failed` after a run that failed with it, for the game.
+///
+/// # Safety
+///
+/// No other thread may read or write the environment meanwhile.
+unsafe fn apply_safe_graphics(folders: &Folders) {
+    let marker = folders.local_state.join(SAFE_GRAPHICS_FILE);
+    let asked =
+        std::fs::read_to_string(folders.local_state.join(ENVIRONMENT_FILE)).ok().and_then(|text| {
+            environment_lines(&text)
+                .filter(|(name, _)| *name == "SUNSET_SAFE_GRAPHICS")
+                .last()
+                .map(|(_, value)| value != "0")
+        });
+    if asked == Some(false) {
+        let _ = std::fs::remove_file(folders.local_state.join(GRAPHICS_FAILED_FILE));
+        if std::fs::remove_file(&marker).is_ok() {
+            println!(
+                "Sunset safe graphics: cleared ({ENVIRONMENT_FILE} has SUNSET_SAFE_GRAPHICS=0)"
+            );
+        }
+        return;
+    }
+    let text = std::fs::read_to_string(&marker).unwrap_or_default();
+    let (state, reason) = safe_graphics_marker(&text);
+    let value = match state {
+        Some("wanted") => {
+            let on = text.replacen("state=wanted", "state=on", 1);
+            if let Err(e) = std::fs::write(&marker, on) {
+                println!("Sunset safe graphics: {SAFE_GRAPHICS_FILE} not updated: {e}");
+            }
+            "1"
+        }
+        Some("on") => "1",
+        Some("failed") => "failed",
+        _ if asked == Some(true) => "1",
+        _ => return,
+    };
+    match state {
+        Some(_) => println!(
+            "Sunset safe graphics: on (the last start lost the graphics device: {})",
+            if reason.is_empty() { "no reason given" } else { reason }
+        ),
+        None => println!("Sunset safe graphics: on ({ENVIRONMENT_FILE} asks for it)"),
+    }
+    // SAFETY: the caller guarantees no other thread uses the environment now.
+    unsafe {
+        std::env::set_var("SUNSET_SAFE_GRAPHICS", value);
+        for (name, value) in SAFE_GRAPHICS_SWITCHES {
+            std::env::set_var(name, value);
+        }
+    }
+}
+
+/// The `state=` (`wanted`, `on` or `failed`; anything else is `None`) and `reason=` of a safe
+/// graphics marker.
+fn safe_graphics_marker(text: &str) -> (Option<&str>, &str) {
+    let value = |key: &str| {
+        text.lines().find_map(|line| {
+            let (k, v) = line.split_once('=')?;
+            (k.trim() == key).then_some(v.trim())
+        })
+    };
+    let state = value("state").filter(|state| matches!(*state, "wanted" | "on" | "failed"));
+    (state, value("reason").unwrap_or(""))
 }
 
 /// The `NAME=value` pairs of an `environment.txt`, trimmed; a line without `=`, or with no

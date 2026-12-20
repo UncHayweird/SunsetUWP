@@ -9,6 +9,9 @@ impl<T> HResult<T> for windows::core::Result<T> {
 
         self.map_err(|err| {
             log::error!("{description} failed: {err}");
+            // Console port: the failing call also reaches output.txt on UWP.
+            #[cfg(dx12)]
+            crate::dx12::dred::print_failure(description, &err);
 
             match err.code() {
                 Foundation::E_OUTOFMEMORY => crate::DeviceError::OutOfMemory,

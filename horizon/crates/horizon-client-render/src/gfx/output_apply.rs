@@ -319,9 +319,15 @@ impl Drop for DisplayReader {
 }
 
 /// What `surface` offers now (`None` offscreen): Vulkan's offered formats can change with
-/// desktop HDR or the window's output, and a display can offer the other encoding.
+/// desktop HDR or the window's output, and a display can offer the other encoding. On the
+/// console (unofficial Xbox port) the swapchain offers HDR10 on every display, so a display that
+/// reports it can't take HDR10 offers none, as when the renderer was made.
 fn offer(surface: Option<&wgpu::Surface>, adapter: &wgpu::Adapter) -> Option<Option<hdr::Output>> {
-    Some(hdr::output(&surface?.get_capabilities(adapter)))
+    let offered = hdr::output(&surface?.get_capabilities(adapter));
+    #[cfg(target_vendor = "uwp")]
+    let offered =
+        offered.filter(|_| winit::platform::windows::display_hdr().is_none_or(|d| d.capable));
+    Some(offered)
 }
 
 /// Takes what a due poll read into `reading` and `caps`: the display's report `now`, and what

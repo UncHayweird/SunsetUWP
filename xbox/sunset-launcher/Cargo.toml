@@ -32,6 +32,8 @@ features = [
     "Security_Cryptography",
     "Security_Cryptography_DataProtection",
     "Storage_Streams",
+    # The message box when even safe graphics can't draw (`safe_graphics::show_message`).
+    "UI_Popups",
     # The Java runtime loaded into the app's own process (`java_vm`).
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
