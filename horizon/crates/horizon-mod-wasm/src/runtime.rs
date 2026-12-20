@@ -1108,6 +1108,30 @@ impl WasmMod {
                                 },
                             )))
                         }
+                        // The Xbox port (Sunset): registry mods are built for newer Horizon
+                        // than the port's, and import calls it lacks (AppleSkin+ and Jade:
+                        // `ClientHost::request_title_options_page`). On the console such a call
+                        // links to one that fails only if the mod makes it, so the rest of the
+                        // mod runs. A call this game changed is still refused.
+                        Err(false) if cfg!(target_vendor = "uwp") => {
+                            log::warn!(
+                                "wasm: `{key}` isn't in this game; linked so it fails only if called"
+                            );
+                            let call = key.to_owned();
+                            Some(Extern::Func(Func::wrap(
+                                store,
+                                move |_: Caller<'_, State>,
+                                      _: u32,
+                                      _: u32,
+                                      _: u32,
+                                      _: u32|
+                                      -> wasmtime::Result<u32> {
+                                    Err(wasmtime::Error::msg(format!(
+                                        "called `{call}`, which this game doesn't have"
+                                    )))
+                                },
+                            )))
+                        }
                         Err(changed) => {
                             unlinked.get_or_insert(Refusal::Call {
                                 call: key.to_owned(),
