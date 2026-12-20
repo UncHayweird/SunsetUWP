@@ -47,6 +47,8 @@ Build 57 passed: 5119 asset files (474 MB) downloaded in 24 s and imported in 11
 
 ## Build 64: first start with no game files
 
+**Passed on the console in build 66** (build 64's START FRESH TEST couldn't move the open files; see below): the setup screen appeared, made the game files, and restarted into the launcher; PLAY opened a world. The setup run's own log was lost to the restart, so build 68 keeps it as `output-before-restart.txt`.
+
 A console with no game files used to show only Horizon's "files missing" screen, with QUIT.
 Sign-in and PREPARE TEST are on the launcher page, which that console never reached. Build 64
 puts a setup screen in its place. It shows on the launcher run only, when the folder the host
