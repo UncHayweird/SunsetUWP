@@ -812,7 +812,10 @@ fn a_mod_needing_an_original_jar_is_built_in_only_when_the_console_can_get_it() 
     let listed = sunset_launcher::jars::LISTED[0].sha512;
     let from = jar_sources(&manifest(listed), |_| panic!("asked Modrinth")).unwrap();
     assert_eq!(from.len(), 1);
-    assert!(from[0].ends_with(sunset_launcher::jars::LISTED[0].from), "{from:?}");
+    assert!(
+        from[0].ends_with(sunset_launcher::jars::LISTED[0].from),
+        "{from:?}"
+    );
     // On Modrinth only.
     let other = "ab".repeat(64);
     let from = jar_sources(&manifest(&other), |sha| sha == other).unwrap();
@@ -836,17 +839,36 @@ fn the_fit_memory_comes_back_as_it_was_kept_and_drops_what_the_checkout_lacks() 
         (root.join("horizon/crates/gone.rs"), "x".to_owned()),
         (file.clone(), "bad\tname".to_owned()),
     ];
-    let linked = vec![(cargo.clone(), "cpal".to_owned(), "{ version = \"0.15\" }".to_owned())];
-    let text = crate::fit_memory(root, &widen, &linked);
+    let linked = vec![(
+        cargo.clone(),
+        "cpal".to_owned(),
+        "{ version = \"0.15\" }".to_owned(),
+    )];
+    let ungate = vec![
+        (file.clone(), "hud".to_owned(), Some("Game".to_owned())),
+        (file.clone(), "free_fn".to_owned(), None),
+        (root.join("horizon/crates/gone.rs"), "y".to_owned(), None),
+    ];
+    let text = crate::fit_memory(root, &widen, &linked, &ungate);
     assert_eq!(
         text,
         "pub\thorizon/crates/a/src/lib.rs\tParked.tridents\n\
-         use\thorizon/crates/a/Cargo.toml\tcpal\t{ version = \"0.15\" }\n"
+         use\thorizon/crates/a/Cargo.toml\tcpal\t{ version = \"0.15\" }\n\
+         test\thorizon/crates/a/src/lib.rs\thud\tGame\n\
+         test\thorizon/crates/a/src/lib.rs\tfree_fn\t\n"
     );
     std::fs::remove_file(&cargo).unwrap();
-    let (widen, linked) = crate::read_fit_memory(root, &text);
-    assert_eq!(widen, vec![(root.join("horizon/crates/a/src/lib.rs"), "Parked.tridents".to_owned())]);
+    let (widen, linked, ungate) = crate::read_fit_memory(root, &text);
+    let lib = root.join("horizon/crates/a/src/lib.rs");
+    assert_eq!(widen, vec![(lib.clone(), "Parked.tridents".to_owned())]);
     assert!(linked.is_empty());
+    assert_eq!(
+        ungate,
+        vec![
+            (lib.clone(), "hud".to_owned(), Some("Game".to_owned())),
+            (lib, "free_fn".to_owned(), None)
+        ]
+    );
 }
 
 #[test]

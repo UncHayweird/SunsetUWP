@@ -15,8 +15,9 @@ use std::process::Command;
 use horizon_mod_package::index::{self, Index, Kind};
 use sunset_launcher::registry;
 use sunset_native_gen::{
-    Built, ROOT_FROM_MOD, adapt_crate, copies, crate_toml, fit_memory, fixes, github_outputs, ids,
-    jar_sources, list_rs, missing, mixins, read_fit_memory, refusal, requested_text, unpack,
+    Built, ROOT_FROM_MOD, Ungate, adapt_crate, copies, crate_toml, fit_memory, fixes,
+    github_outputs, ids, jar_sources, list_rs, missing, mixins, read_fit_memory, refusal,
+    requested_text, unpack,
 };
 
 const GAME: &str = "26.3";
@@ -103,19 +104,19 @@ fn main() {
     // that found them; if the game then fails in a way they don't explain, they are dropped
     // once and found again.
     let memory = root.join("horizon/target/native-fit.txt");
-    let (mut widen, mut linked) =
-        read_fit_memory(&root, &fs::read_to_string(&memory).unwrap_or_default());
-    let mut remembered = (widen.len(), linked.len());
-    if remembered != (0, 0) {
-        println!(
-            "check: from the last build: {} game items made pub, {} crates added",
-            remembered.0, remembered.1
-        );
-    }
     // Game items a mod's code calls that this build's Horizon builds only for its tests: built
     // in before each round's edits (and the tool's copy of Horizon made again when they change),
-    // with the mods that called them.
-    let mut ungate: Vec<Ungate> = Vec::new();
+    // with the mods that called them (not known for the ones remembered).
+    let (mut widen, mut linked, mut ungate) =
+        read_fit_memory(&root, &fs::read_to_string(&memory).unwrap_or_default());
+    let mut remembered = (widen.len(), linked.len(), ungate.len());
+    if remembered != (0, 0, 0) {
+        println!(
+            "check: from the last build: {} game items made pub, {} crates added, {} test-only \
+             items built in",
+            remembered.0, remembered.1, remembered.2
+        );
+    }
     let mut ungated_by: Vec<String> = Vec::new();
     let mut replaced = copies::Replaced::default();
     // Mods that add the same game modules as another mod still in: each waits for that one to
@@ -256,14 +257,19 @@ fn main() {
             }
         }
         // Before any mod is blamed: the remembered edits may be what fails now.
-        if remembered != (0, 0) {
+        if remembered != (0, 0, 0) {
             println!(
                 "check: the game didn't compile with the edits remembered from the last build: \
                  trying again without them"
             );
             widen.drain(..remembered.0);
             linked.drain(..remembered.1);
-            remembered = (0, 0);
+            if remembered.2 != 0 {
+                ungate.drain(..remembered.2);
+                // The tool's copy of Horizon has them built in: made again without.
+                stage = None;
+            }
+            remembered = (0, 0, 0);
             restore(originals);
             continue;
         }
@@ -369,7 +375,7 @@ fn main() {
         let _ = fs::write(marker, list);
         // Kept only from a build that checked them; a build without mods leaves the last one's.
         if !built.is_empty() && !skip {
-            let _ = fs::write(&memory, fit_memory(&root, &widen, &linked));
+            let _ = fs::write(&memory, fit_memory(&root, &widen, &linked, &ungate));
         }
     }
 
@@ -671,8 +677,6 @@ fn apply_ungate(ungate: &[Ungate], originals: &mut Originals) {
         }
     }
 }
-
-type Ungate = (PathBuf, String, Option<String>);
 
 /// The items the check's errors say the code can't find that Horizon builds only for its
 /// tests (each as file, name, the type of its `impl`), and the test-only items their code uses

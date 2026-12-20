@@ -93,7 +93,10 @@ pub fn refusal(m: &Manifest) -> Option<String> {
 /// Horizon reads, never runs): Sunset's list of downloads, else Modrinth (`on_modrinth` asks it for
 /// a SHA-512). Sunset's launcher downloads them at PLAY. The first jar with neither is why the mod
 /// is left out: Horizon won't start a built-in mod without its jar.
-pub fn jar_sources(m: &Manifest, on_modrinth: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
+pub fn jar_sources(
+    m: &Manifest,
+    on_modrinth: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, String> {
     m.jar
         .iter()
         .map(|jar| {
@@ -363,19 +366,29 @@ pub fn unpack(hmod: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The game items a build made `pub` and the crates it had a game crate use, so mods' code
-/// compiles with this Horizon (each found by a round of `cargo check`), kept for the next build
-/// in its cache (`horizon/target/native-fit.txt`): applied all at once there, they spare it the
-/// rounds that found them. One line each, tab-separated, paths from `root` with `/`.
+/// A game item this build's Horizon builds only for its tests, that a mod's code calls: its
+/// file, its name and the type it belongs to, if any.
+pub type Ungate = (std::path::PathBuf, String, Option<String>);
+
+/// The game items a build made `pub`, the crates it had a game crate use and the test-only
+/// items it built in, so mods' code compiles with this Horizon (each found by a round of
+/// `cargo check`), kept for the next build in its cache (`horizon/target/native-fit.txt`):
+/// applied all at once there, they spare it the rounds that found them. One line each,
+/// tab-separated, paths from `root` with `/`.
 pub fn fit_memory(
     root: &Path,
     widen: &[(std::path::PathBuf, String)],
     linked: &[(std::path::PathBuf, String, String)],
+    ungate: &[Ungate],
 ) -> String {
     let base = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let relative = |path: &Path| -> Option<String> {
         let path = path.canonicalize().ok()?;
-        let path = path.strip_prefix(&base).ok()?.to_string_lossy().replace('\\', "/");
+        let path = path
+            .strip_prefix(&base)
+            .ok()?
+            .to_string_lossy()
+            .replace('\\', "/");
         Some(path)
     };
     let plain = |text: &str| !text.contains(['\t', '\n', '\r']);
@@ -390,6 +403,12 @@ pub fn fit_memory(
             out += &format!("use\t{cargo}\t{name}\t{spec}\n");
         }
     }
+    for (path, name, owner) in ungate {
+        let owner = owner.as_deref().unwrap_or("");
+        if let Some(path) = relative(path).filter(|_| plain(name) && plain(owner)) {
+            out += &format!("test\t{path}\t{name}\t{owner}\n");
+        }
+    }
     out
 }
 
@@ -399,8 +418,12 @@ pub fn fit_memory(
 pub fn read_fit_memory(
     root: &Path,
     text: &str,
-) -> (Vec<(std::path::PathBuf, String)>, Vec<(std::path::PathBuf, String, String)>) {
-    let (mut widen, mut linked) = (Vec::new(), Vec::new());
+) -> (
+    Vec<(std::path::PathBuf, String)>,
+    Vec<(std::path::PathBuf, String, String)>,
+    Vec<Ungate>,
+) {
+    let (mut widen, mut linked, mut ungate) = (Vec::new(), Vec::new(), Vec::new());
     for line in text.lines() {
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
@@ -410,10 +433,14 @@ pub fn read_fit_memory(
             ["use", cargo, name, spec] if root.join(cargo).is_file() => {
                 linked.push((root.join(cargo), name.to_string(), spec.to_string()));
             }
+            ["test", path, name, owner] if root.join(path).is_file() => {
+                let owner = (!owner.is_empty()).then(|| owner.to_string());
+                ungate.push((root.join(path), name.to_string(), owner));
+            }
             _ => {}
         }
     }
-    (widen, linked)
+    (widen, linked, ungate)
 }
 
 #[cfg(test)]
