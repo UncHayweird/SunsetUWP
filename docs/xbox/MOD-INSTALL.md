@@ -3,6 +3,10 @@
 For the repository owner. A native mod has to be built into Sunset, so one request makes one
 new build. Content mods don't need this: BROWSE installs them on the console.
 
+**Once, first:** the repository's Issues must be on, or the QR code opens a 404 page. On
+GitHub, open the repository's **Settings**, then **General**, scroll to **Features** and tick
+**Issues**.
+
 1. On the console, open BROWSE and press **INSTALL** on the mod. Scan the QR code with your
    phone. (Or open `github.com/UncHayweird/SunsetUWP/issues/new/choose`, pick **Install a
    native mod** and type the mod id shown on the console.)
