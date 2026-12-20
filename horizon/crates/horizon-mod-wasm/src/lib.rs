@@ -500,6 +500,8 @@ pub fn load_installed(
     let game_dir = &launch.context.game_dir;
     let dev = &launch.context.dev_mods;
     let budget = compile_budget::CompileBudget::read(launch, player_dir);
+    // Before the cache: preparing it makes an engine, whose settings this choice sets.
+    runtime::choose_engine(game_dir);
     let mut cache = module_cache::ModuleCache::new(game_dir.join(module_cache::CACHE_DIR));
     if let Ok(budget) = budget.as_ref() {
         cache.budget = *budget;
@@ -583,9 +585,17 @@ pub fn load_installed(
             ..Loaded::default()
         },
         Ok(_) => {
-            let std = std::env::current_exe()
+            let std_path = std::env::current_exe()
                 .ok()
-                .and_then(|exe| std::fs::read(exe.with_file_name("horizon-wasm-std.wasm")).ok());
+                .map(|exe| exe.with_file_name("horizon-wasm-std.wasm"));
+            let std = std_path.as_ref().and_then(|path| std::fs::read(path).ok());
+            let shown = std_path
+                .as_ref()
+                .map_or_else(|| "(no exe path)".into(), |path| path.display().to_string());
+            match &std {
+                Some(bytes) => log::info!("wasm std: {} bytes from {shown}", bytes.len()),
+                None => log::info!("wasm std: MISSING {shown}"),
+            }
             load_available_std(
                 std.as_deref(),
                 packages,
@@ -596,6 +606,20 @@ pub fn load_installed(
         }
     };
     refused.append(&mut loaded.refused);
+    log::info!(
+        "wasm loaded: [{}] refused: [{}]",
+        loaded
+            .manifests
+            .iter()
+            .map(|manifest| manifest.id.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        refused
+            .iter()
+            .map(|(id, why)| format!("{id}: {why}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
     report_refusals(&refused, &mut std::io::stdout().lock());
     let _ = REFUSED.set(refused.clone());
     loaded.refused = refused;
@@ -656,7 +680,19 @@ fn initialize_selected<'a>(
     let _timer = load_times::timer(load_times::Phase::Initialize);
     let mut refused = Vec::new();
     for (manifest, module) in modules {
-        if !initialize_modules(std::slice::from_ref(module), inventory) {
+        let started = std::time::Instant::now();
+        if initialize_modules(std::slice::from_ref(module), inventory) {
+            log::info!(
+                "wasm init {}: ok in {} ms",
+                manifest.id,
+                started.elapsed().as_millis()
+            );
+        } else {
+            log::info!(
+                "wasm init {}: failed after {} ms",
+                manifest.id,
+                started.elapsed().as_millis()
+            );
             module.disable();
             refused.push((
                 manifest.id.clone(),

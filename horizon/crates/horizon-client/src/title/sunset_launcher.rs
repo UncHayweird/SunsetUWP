@@ -110,6 +110,10 @@ pub(super) enum Hit {
     RequestBuild(usize),
     /// CLOSE on that QR code.
     CloseRequest,
+    /// INSTALL on the question before a code mod's first install.
+    ConfirmInstall,
+    /// BACK on that question: nothing is installed.
+    CancelInstall,
     /// YES to a new instance with a newly built-in mod on.
     AcceptOffer,
     /// NO to it: the mod stays off in every instance until switched on in MODS.
@@ -121,22 +125,29 @@ pub(super) enum Hit {
 pub(super) enum Section {
     #[default]
     Mods,
+    /// BROWSE only: the registry's native mods, which a Sunset build has to have built in.
+    Native,
     ResourcePacks,
     ShaderPacks,
     Modpacks,
 }
 
 impl Section {
-    const ALL: [Section; 4] = [
+    /// BROWSE's sub-tabs.
+    const BROWSE: [Section; 5] = [
         Section::Mods,
+        Section::Native,
         Section::ResourcePacks,
         Section::ShaderPacks,
         Section::Modpacks,
     ];
+    /// MODS's sub-tabs: what an instance holds.
+    const INSTALLED: [Section; 3] = [Section::Mods, Section::ResourcePacks, Section::ShaderPacks];
 
     fn label(self) -> &'static str {
         match self {
             Section::Mods => "MODS",
+            Section::Native => "NATIVE",
             Section::ResourcePacks => "RESOURCE PACKS",
             Section::ShaderPacks => "SHADER PACKS",
             Section::Modpacks => "MODPACKS",
@@ -147,7 +158,7 @@ impl Section {
         match self {
             Section::ResourcePacks => Some(Folder::Resource),
             Section::ShaderPacks => Some(Folder::Shader),
-            Section::Mods | Section::Modpacks => None,
+            Section::Mods | Section::Native | Section::Modpacks => None,
         }
     }
 }
@@ -162,7 +173,7 @@ struct Fetching {
     done: Receiver<Result<Vec<Missed>, Box<Missed>>>,
 }
 
-/// What the Browse tab knows of Horizon's registry.
+/// What the Browse tab knows of the mod registry.
 #[derive(Default)]
 struct Browse {
     index: Option<Arc<Index>>,
@@ -171,6 +182,8 @@ struct Browse {
     /// Beside `listings`: whether each is a native mod, and whether that is built in.
     native: Vec<bool>,
     built_in: Vec<bool>,
+    /// Beside `listings`: whether the copy installed in the instance is a code (wasm) mod.
+    code: Vec<bool>,
     /// The ids of the native mods built into this build.
     built: Vec<String>,
     /// What the worker is doing, or why it failed.
@@ -178,7 +191,16 @@ struct Browse {
     loading: Option<Receiver<Result<Loaded, String>>>,
     /// The name of what is being installed.
     installing: Option<(String, Receiver<Installed>)>,
+    /// A code mod downloaded and checked, waiting for the player's yes before it is installed.
+    confirm: Option<Pending>,
     page: usize,
+}
+
+/// A checked download of a code mod, held until the player answers the question.
+struct Pending {
+    name: String,
+    checked: mod_registry::Checked,
+    index: Arc<Index>,
 }
 
 impl Browse {
@@ -186,16 +208,24 @@ impl Browse {
     fn relist(&mut self, section: Section, dir: &Path) {
         self.native.clear();
         self.built_in.clear();
+        self.code.clear();
         let Some(index) = &self.index else {
             self.listings.clear();
             return;
         };
         self.listings = match section {
             Section::Mods => {
-                let mut out = mod_registry::listings(index, dir);
-                self.native = vec![false; out.len()];
-                self.built_in = vec![false; out.len()];
-                // Native mods after the content mods: INSTALL asks for a build with one in.
+                let out = mod_registry::listings(index, dir);
+                // Only what is installed: the registry doesn't say which mods have code.
+                self.code = out
+                    .iter()
+                    .map(|l| l.installed.is_some() && mod_registry::installed_code(dir, &l.id))
+                    .collect();
+                out
+            }
+            // INSTALL asks for a build with the mod built in.
+            Section::Native => {
+                let mut out = Vec::new();
                 for (listing, built_in) in mod_registry::native_listings(index, &self.built) {
                     out.push(listing);
                     self.native.push(true);
@@ -231,6 +261,7 @@ impl Browse {
         };
         self.native.resize(self.listings.len(), false);
         self.built_in.resize(self.listings.len(), false);
+        self.code.resize(self.listings.len(), false);
         let pages = self.listings.len().div_ceil(ROWS).max(1);
         self.page = self.page.min(pages - 1);
     }
@@ -275,6 +306,49 @@ fn request_url(id: &str) -> String {
     )
 }
 
+/// Installs the registry mod `checked` holds into the instance `game` and switches it on. The
+/// install goes by the index as it is now (`install_current_with`), and is served only the
+/// checked bytes, so what is installed is what was checked (and, for a code mod, what the player
+/// said yes to). Code mods are allowed: the caller asked first where it had to.
+fn finish_install(
+    name: &str,
+    game: &Path,
+    index: Arc<Index>,
+    checked: &mod_registry::Checked,
+) -> (Result<String, String>, Option<Arc<Index>>) {
+    let bytes = checked.bytes.clone();
+    let url = checked.url.clone();
+    let serve = move |at: &str, max: u64| -> Result<Vec<u8>, String> {
+        if at != url || bytes.len() as u64 > max {
+            return Err("the registry changed since the download: press INSTALL again".into());
+        }
+        Ok(bytes.to_vec())
+    };
+    let (done, index) = mod_registry::install_current_with(index, game, &checked.id, &serve, true);
+    let done = done.and_then(|d| {
+        ::sunset_launcher::set_on(game, &d.id, true)
+            .map_err(|e| format!("installed, but the mod settings file couldn't be saved: {e}"))?;
+        let how = if d.verified {
+            "signature checked"
+        } else {
+            "checksum checked, unsigned"
+        };
+        Ok(if d.code {
+            format!(
+                "Installed {name} {} ({how}). It is a code mod. It is switched on and loads at \
+                 PLAY.",
+                d.version
+            )
+        } else {
+            format!(
+                "Installed {name} {} ({how}) and switched on: it loads at PLAY.",
+                d.version
+            )
+        })
+    });
+    (done, index)
+}
+
 /// A newly built-in native mod, offered a new instance on PLAY.
 struct Offer {
     id: String,
@@ -293,6 +367,8 @@ struct Installed {
     /// The line for the player.
     done: Result<String, String>,
     index: Option<Arc<Index>>,
+    /// A code mod checked and not installed: the player is asked first.
+    confirm: Option<Pending>,
 }
 
 pub(super) struct Launcher {
@@ -455,6 +531,10 @@ impl Launcher {
         if self.request.borrow_mut().take().is_some() {
             return true;
         }
+        if self.tab.get() == Tab::Browse && self.browse.borrow().confirm.is_some() {
+            self.cancel_install();
+            return true;
+        }
         // B hides the offer until the next start; it stays unanswered.
         if self.tab.get() == Tab::Home && self.offer.borrow_mut().take().is_some() {
             return true;
@@ -481,7 +561,9 @@ impl Launcher {
     pub(super) fn open_tab(&self, tab: Tab) {
         self.tab.set(tab);
         self.request.borrow_mut().take();
-        if tab == Tab::Mods && self.section.get() == Section::Modpacks {
+        self.drop_confirm();
+        // MODS has no NATIVE or MODPACKS sub-tab.
+        if tab == Tab::Mods && matches!(self.section.get(), Section::Native | Section::Modpacks) {
             self.section.set(Section::Mods);
         }
         *self.note.borrow_mut() = None;
@@ -498,14 +580,14 @@ impl Launcher {
         }
     }
 
-    /// Fetches Horizon's signed registry list and the index it pins, on a worker, then lists what
+    /// Fetches the signed registry list and the index it pins, on a worker, then lists what
     /// this game can install.
     pub(super) fn reload(&self) {
         let mut browse = self.browse.borrow_mut();
         if browse.loading.is_some() || browse.installing.is_some() {
             return;
         }
-        browse.status = Some(("Checking Horizon's registry…".to_owned(), false));
+        browse.status = Some(("Checking the mod registry…".to_owned(), false));
         let (send, receive) = channel();
         browse.loading = Some(receive);
         let (dist, game) = (self.state.join("registry"), self.dir());
@@ -531,22 +613,34 @@ impl Launcher {
         self.section.set(section);
         self.page.set(0);
         self.confirm_remove.borrow_mut().take();
+        self.request.borrow_mut().take();
+        self.drop_confirm();
         let mut browse = self.browse.borrow_mut();
         browse.page = 0;
         browse.relist(section, &self.dir());
     }
 
-    /// Installs entry `i` of the list on a worker. A mod is checked as the game's own browser
-    /// checks it (the author's signature, the SHA-256, no code) and switched on; a pack as
-    /// Horizon's launcher checks it, into the instance's pack folder.
+    /// Installs entry `i` of the list on a worker. A mod is downloaded and checked as the game's
+    /// own browser checks it (the author's signature, the SHA-256, the package; native mods are
+    /// refused). A code mod's first install waits for the player's yes (`confirm_install`), with
+    /// the checked file held, so the question can say whether it is signed; anything else is
+    /// installed and switched on at once. A pack is installed as the launcher installs it, into
+    /// the instance's pack folder.
     pub(super) fn install(&self, i: usize) {
         let section = self.section.get();
+        if section == Section::Native {
+            return;
+        }
         let mut browse = self.browse.borrow_mut();
         let (Some(index), Some(listing)) = (browse.index.clone(), browse.listings.get(i).cloned())
         else {
             return;
         };
-        if browse.loading.is_some() || browse.installing.is_some() || self.fetching() {
+        if browse.loading.is_some()
+            || browse.installing.is_some()
+            || browse.confirm.is_some()
+            || self.fetching()
+        {
             return;
         }
         if listing.installed.as_deref() == Some(listing.version.as_str()) {
@@ -563,24 +657,7 @@ impl Launcher {
         let game = self.dir();
         worker("sunset-install", move || {
             let get = &::sunset_launcher::registry::get;
-            let (done, index) = if section == Section::Mods {
-                let (done, index) = mod_registry::install_current(index, &game, &listing.id, get);
-                let done = done.and_then(|d| {
-                    ::sunset_launcher::set_on(&game, &d.id, true).map_err(|e| {
-                        format!("installed, but horizon-mods.txt couldn't be saved: {e}")
-                    })?;
-                    let how = if d.verified {
-                        "signature checked"
-                    } else {
-                        "checksum checked, unsigned"
-                    };
-                    Ok(format!(
-                        "Installed {} {} ({how}) and switched on: it loads at PLAY.",
-                        listing.name, d.version
-                    ))
-                });
-                (done, index)
-            } else {
+            if section != Section::Mods {
                 let done = ::sunset_launcher::packs::install(&index, &game, &listing.id, get).map(
                     |version| {
                         format!(
@@ -589,19 +666,93 @@ impl Launcher {
                         )
                     },
                 );
-                (done, Some(index))
+                let _ = send.send(Installed {
+                    done,
+                    index: Some(index),
+                    confirm: None,
+                });
+                return;
+            }
+            let was_code = mod_registry::installed_code(&game, &listing.id);
+            let checked = match mod_registry::check_download(&index, &game, &listing.id, get) {
+                Ok(checked) => checked,
+                Err(e) => {
+                    let _ = send.send(Installed {
+                        done: Err(e),
+                        index: Some(index),
+                        confirm: None,
+                    });
+                    return;
+                }
             };
-            // The registry lists some mods as content only that hold code in the file.
-            let done = done.map_err(|e| match e.contains("code mods are installed") {
-                true => format!(
-                    "{} holds code (the registry lists it as content only): the console can't \
-                     run code mods yet",
-                    listing.name
-                ),
-                false => e,
+            // Asked before a first install, and again when an update brings code that wasn't
+            // there or isn't signed: either can be new code.
+            let ask =
+                checked.code && (listing.installed.is_none() || !was_code || !checked.verified);
+            if ask {
+                let pending = Pending {
+                    name: listing.name.clone(),
+                    checked,
+                    index: index.clone(),
+                };
+                let done = Ok(String::new());
+                let _ = send.send(Installed {
+                    done,
+                    index: Some(index),
+                    confirm: Some(pending),
+                });
+                return;
+            }
+            let (done, index) = finish_install(&listing.name, &game, index, &checked);
+            let _ = send.send(Installed {
+                done,
+                index,
+                confirm: None,
             });
-            let _ = send.send(Installed { done, index });
         });
+    }
+
+    /// INSTALL on the code mod question: installs the file that was checked, and switches it on.
+    pub(super) fn confirm_install(&self) {
+        let mut browse = self.browse.borrow_mut();
+        if browse.installing.is_some() || browse.loading.is_some() {
+            return;
+        }
+        let Some(pending) = browse.confirm.take() else {
+            return;
+        };
+        log::info!(
+            "Sunset launcher: installing code mod {} (asked)",
+            pending.checked.id
+        );
+        browse.status = Some((format!("Installing {}…", pending.name), false));
+        let (send, receive) = channel();
+        browse.installing = Some((pending.name.clone(), receive));
+        let game = self.dir();
+        worker("sunset-install", move || {
+            let (done, index) =
+                finish_install(&pending.name, &game, pending.index, &pending.checked);
+            let _ = send.send(Installed {
+                done,
+                index,
+                confirm: None,
+            });
+        });
+    }
+
+    /// BACK on the code mod question: nothing is installed.
+    pub(super) fn cancel_install(&self) {
+        let mut browse = self.browse.borrow_mut();
+        if let Some(pending) = browse.confirm.take() {
+            browse.status = Some((format!("{} was not installed.", pending.name), false));
+        }
+    }
+
+    /// The code mod question goes, unanswered: nothing is installed.
+    fn drop_confirm(&self) {
+        if let Ok(mut browse) = self.browse.try_borrow_mut() {
+            browse.confirm = None;
+        }
     }
 
     /// Takes what the workers finished.
@@ -612,6 +763,8 @@ impl Launcher {
         self.poll_probe();
         let dir = self.dir();
         let section = self.section.get();
+        // The code mod question shows only on BROWSE > MODS, where it was asked.
+        let asking_here = self.tab.get() == Tab::Browse && section == Section::Mods;
         let mut browse = self.browse.borrow_mut();
         if let Some(receive) = &browse.loading {
             match receive.try_recv() {
@@ -644,6 +797,21 @@ impl Launcher {
         let mut installed = false;
         if let Some((name, receive)) = &browse.installing {
             match receive.try_recv() {
+                Ok(got) if got.confirm.is_some() => {
+                    if asking_here {
+                        log::info!("Sunset launcher: {name} is a code mod: asking first");
+                        browse.status = None;
+                        browse.confirm = got.confirm;
+                    } else {
+                        // The player left BROWSE > MODS while it downloaded: don't ask there.
+                        log::info!("Sunset launcher: {name} is a code mod, not asked: page left");
+                        browse.status = Some((format!("{name} was not installed."), false));
+                    }
+                    if let Some(index) = got.index {
+                        browse.index = Some(index);
+                    }
+                    browse.installing = None;
+                }
                 Ok(got) => {
                     browse.status = Some(match got.done {
                         Ok(line) => {
@@ -1682,6 +1850,70 @@ impl Launcher {
         );
     }
 
+    /// BROWSE's question before a code mod's first install: what it can do, whether it is
+    /// signed, INSTALL or BACK. The file is already downloaded and checked.
+    fn confirm_card(
+        &self,
+        f: &mut Frame,
+        atlas: &HudAtlas,
+        batch: &mut HudBatch,
+        cursor: (f32, f32),
+        pending: &Pending,
+    ) {
+        self.sheet(f, atlas, batch, "INSTALL", "a code mod");
+        let (tx, mut y) = (96.0, 200.0);
+        for l in f.wrap(
+            atlas,
+            &format!("{} runs code inside the game.", pending.name),
+            24.0,
+            1080.0,
+            2,
+        ) {
+            f.text(atlas, batch, &l, tx, y, 24.0, SUN);
+            y += 34.0;
+        }
+        y += 6.0;
+        let signed = if pending.checked.verified {
+            ("Signed by its author.", GOOD)
+        } else {
+            ("Unsigned: nobody's key vouches for this file.", DUSK)
+        };
+        for (l, color) in [
+            (
+                "It can only use the game's mod calls: no files, no network.",
+                TEXT,
+            ),
+            signed,
+            ("A: Install   B: Back", MUTED),
+        ] {
+            f.text(atlas, batch, l, tx, y, 16.0, color);
+            y += 30.0;
+        }
+        // INSTALL where the row's INSTALL was, so the controller's cursor is already on it.
+        let install = [1008.0, y + 16.0, 180.0, 40.0];
+        self.button(
+            f,
+            atlas,
+            batch,
+            cursor,
+            Hit::ConfirmInstall,
+            "INSTALL",
+            install,
+            ButtonStyle::Solid,
+        );
+        let back = [808.0, y + 16.0, 180.0, 40.0];
+        self.button(
+            f,
+            atlas,
+            batch,
+            cursor,
+            Hit::CancelInstall,
+            "BACK",
+            back,
+            ButtonStyle::Outline,
+        );
+    }
+
     /// The PLAY tab's account card, right of the instance's: signed out, signing in (the code to
     /// type on another device), or signed in. It ends above the controller hints.
     fn account_card(
@@ -1853,7 +2085,7 @@ impl Launcher {
             self.instance_name()
         );
         f.text(atlas, batch, &summary, 200.0, 134.0, 14.0, MUTED);
-        self.subtabs(f, atlas, batch, cursor, &Section::ALL[..3]);
+        self.subtabs(f, atlas, batch, cursor, &Section::INSTALLED);
         // What stops play, else the last thing done.
         let mut y = 212.0;
         let blocker = self.blocker.borrow();
@@ -1882,7 +2114,7 @@ impl Launcher {
         if checks.is_empty() {
             let lines = [
                 "No mods in this instance yet.",
-                "BROWSE installs mods from Horizon's registry. Mods made elsewhere go in this",
+                "BROWSE installs mods from the mod registry. Mods made elsewhere go in this",
                 "instance's horizon-mods folder (Device Portal, LocalState).",
             ];
             for l in lines {
@@ -2354,21 +2586,23 @@ impl Launcher {
             return;
         }
         let browse = self.browse.borrow();
+        // The code mod question alone, so the controller reaches only its two buttons.
+        if let Some(pending) = &browse.confirm {
+            self.confirm_card(f, atlas, batch, cursor, pending);
+            return;
+        }
         let section = self.section.get();
         let line = if browse.index.is_some() {
             format!(
-                "{} from Horizon's registry · installs into {}",
+                "{} from the mod registry · installs into {}",
                 browse.listings.len(),
                 self.instance_name()
             )
         } else {
-            format!(
-                "Horizon's registry · installs into {}",
-                self.instance_name()
-            )
+            format!("the mod registry · installs into {}", self.instance_name())
         };
         self.sheet(f, atlas, batch, "BROWSE", &line);
-        self.subtabs(f, atlas, batch, cursor, &Section::ALL);
+        self.subtabs(f, atlas, batch, cursor, &Section::BROWSE);
         let busy = browse.loading.is_some() || browse.installing.is_some();
         if !busy {
             self.button(
@@ -2383,6 +2617,16 @@ impl Launcher {
             );
         }
         let mut y = 212.0;
+        // Always there, above any status: a native mod needs a new Sunset build.
+        if section == Section::Native {
+            for l in [
+                "Native mods have to be built into Sunset. INSTALL shows a QR code: send the",
+                "request from your phone, then install the new build (about an hour).",
+            ] {
+                f.text(atlas, batch, l, 76.0, y, 13.0, CYAN);
+                y += 18.0;
+            }
+        }
         if let Some((status, failed)) = &browse.status {
             for l in f.wrap(atlas, status, 13.0, 760.0, 2) {
                 f.text(
@@ -2398,9 +2642,8 @@ impl Launcher {
             }
         } else if browse.index.is_some() {
             let about = match section {
-                Section::Mods => {
-                    "Code mods: INSTALL asks for a Sunset build with the mod built in."
-                }
+                Section::Mods => "Content and code mods. A code mod asks you before it installs.",
+                Section::Native => "",
                 Section::ResourcePacks => {
                     "After PLAY, turn them on in the game's options (Resource Packs)."
                 }
@@ -2412,7 +2655,7 @@ impl Launcher {
         }
         if section == Section::Modpacks && browse.index.is_some() {
             for (i, l) in [
-                "Horizon's registry has no modpacks yet.",
+                "The mod registry has no modpacks yet.",
                 "When it has, a modpack will install as a new instance with its mods.",
             ]
             .into_iter()
@@ -2445,6 +2688,23 @@ impl Launcher {
             let [x, _, w, h] = row;
             f.fill(atlas, batch, row, PANEL);
             f.text(atlas, batch, &l.name, x + 16.0, ry + 8.0, 16.0, TEXT);
+            let native = browse.native.get(i) == Some(&true);
+            // What kind it is, beside the name: native mods need a new build.
+            let mut mx = x + 16.0 + f.text_w(atlas, &l.name, 16.0) + 14.0;
+            let tag = if native {
+                Some(("Native", DUSK))
+            } else if browse.code.get(i) == Some(&true) {
+                Some(("Code mod", CYAN))
+            } else {
+                None
+            };
+            if let Some((tag, color)) = tag {
+                let tw = f.text_w(atlas, tag, 12.0) + 16.0;
+                let r = [mx, ry + 7.0, tw, 20.0];
+                f.outline(atlas, batch, r, 2.0, color);
+                f.text(atlas, batch, tag, mx + 8.0, ry + 11.0, 12.0, color);
+                mx += tw + 12.0;
+            }
             let meta = format!(
                 "v{} · by {} · {} downloads",
                 l.version,
@@ -2455,7 +2715,6 @@ impl Launcher {
                 },
                 l.downloads
             );
-            let mx = x + 16.0 + f.text_w(atlas, &l.name, 16.0) + 14.0;
             // Not under the button: a long name leaves the details out.
             if mx + f.text_w(atlas, &meta, 12.0) < x + w - 210.0 {
                 f.text(atlas, batch, &meta, mx, ry + 10.0, 12.0, MUTED);
@@ -2464,7 +2723,6 @@ impl Launcher {
                 f.text(atlas, batch, summary, x + 16.0, ry + 34.0, 12.0, MUTED);
             }
             let rect = [x + w - 196.0, ry + (h - 36.0) / 2.0, 180.0, 36.0];
-            let native = browse.native.get(i) == Some(&true);
             if native && browse.built_in.get(i) == Some(&true) {
                 f.text(
                     atlas,

@@ -48,7 +48,7 @@ fn a_mod_for_another_api_is_blocked_with_the_reason() {
     assert_eq!(c.kind, Kind::Unreadable);
     assert!(!c.can_turn_on());
     let Status::Blocked(why) = &c.status else { panic!() };
-    assert!(why.starts_with("Made for a different Horizon version"), "{why}");
+    assert!(why.starts_with("Made for a different game version"), "{why}");
 }
 
 #[test]
@@ -197,8 +197,11 @@ fn the_jars_switched_on_and_built_in_mods_need_are_listed_once_until_saved() {
         jar_entry("pack_de", ABC)
     );
     let teacher = package(built.path(), "", "teacher", &native);
-    fs::write(teacher.join("Cargo.toml"), "[package]\nname = \"mod-teacher\"\nversion = \"1.0.0\"\n")
-        .unwrap();
+    fs::write(
+        teacher.join("Cargo.toml"),
+        "[package]\nname = \"mod-teacher\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
     fs::create_dir_all(teacher.join("src")).unwrap();
     fs::write(teacher.join("src/lib.rs"), "").unwrap();
     set_on(game.path(), "voices", true).unwrap();
@@ -249,7 +252,9 @@ fn listed_jars_skip_modrinth_and_the_others_without_a_source_are_listed() {
     assert_eq!(asked.get(), 0);
     assert!(missed.is_empty());
     assert_eq!(found[0].1, jars::LISTED[0].url);
-    let answer = format!(r#"{{"{ABC}": {{"files": [{{"hashes": {{"sha512": "{ABC}"}}, "url": "https://cdn.example/a.jar"}}]}}}}"#);
+    let answer = format!(
+        r#"{{"{ABC}": {{"files": [{{"hashes": {{"sha512": "{ABC}"}}, "url": "https://cdn.example/a.jar"}}]}}}}"#
+    );
     let lonely = "cd".repeat(64);
     let (found, missed) = jars::sources(
         &[need(lod, "Teacher", true), need(ABC, "Voices", false), need(&lonely, "Lonely", false)],
@@ -283,7 +288,8 @@ fn a_jar_is_kept_only_when_its_hash_matches() {
     assert_eq!(progress.done.load(std::sync::atomic::Ordering::Relaxed), 3);
     let wrong = "ab".repeat(64);
     assert!(jars::save_checked(&b"abd"[..], &wrong, store.path(), &progress).is_err());
-    let left: Vec<_> = fs::read_dir(store.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+    let left: Vec<_> =
+        fs::read_dir(store.path()).unwrap().flatten().map(|e| e.file_name()).collect();
     assert_eq!(left.len(), 1, "only the checked jar stays: {left:?}");
 }
 
@@ -302,7 +308,9 @@ fn only_a_built_in_mods_jar_must_be_had() {
         }
     };
     // A switched-on mod's jar with no source doesn't stop the built-in one's download.
-    let answer = format!(r#"{{"{ABC}": {{"files": [{{"hashes": {{"sha512": "{ABC}"}}, "url": "https://cdn.example/a.jar"}}]}}}}"#);
+    let answer = format!(
+        r#"{{"{ABC}": {{"files": [{{"hashes": {{"sha512": "{ABC}"}}, "url": "https://cdn.example/a.jar"}}]}}}}"#
+    );
     let missed = jars::get(
         &[need(&lonely, "Lonely", false), need(ABC, "Teacher", true)],
         store.path(),
@@ -589,4 +597,60 @@ fn an_instance_for_a_mod_keeps_what_it_needs_on() {
     let mut needed = required_built_in(&checks, "wanted");
     needed.sort();
     assert_eq!(needed, ["base", "middle"]);
+}
+
+/// The smallest valid group member: a `dylink.0` section and the three guest exports, as in
+/// `(module (@custom "dylink.0" "\01\04\00\00\00\00") (func (export "horizon_layout"))
+/// (func (export "horizon_in")) (func (export "horizon_hook")))`.
+fn member_wasm() -> Vec<u8> {
+    let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+    bytes.extend([0, 15, 8]);
+    bytes.extend(b"dylink.0");
+    bytes.extend([1, 4, 0, 0, 0, 0]);
+    bytes.extend([1, 4, 1, 0x60, 0, 0]);
+    bytes.extend([3, 4, 3, 0, 0, 0]);
+    bytes.extend([7, 46, 3]);
+    for (index, name) in ["horizon_layout", "horizon_in", "horizon_hook"].into_iter().enumerate() {
+        bytes.push(name.len() as u8);
+        bytes.extend(name.as_bytes());
+        bytes.extend([0, index as u8]);
+    }
+    bytes.extend([10, 10, 3, 2, 0, 0x0b, 2, 0, 0x0b, 2, 0, 0x0b]);
+    bytes
+}
+
+/// A code (wasm) mod in the mods folder, with a minimal `mod.wasm` its `[wasm]` names.
+fn wasm_mod(game: &Path, id: &str) {
+    let bytes = &member_wasm();
+    let sha512 = horizon_mod_package::manifest::sha512_of(bytes);
+    let dir =
+        package(game, DIR, id, &format!("[wasm]\nsha512 = \"{sha512}\"\ntoolchain = \"1.99.1\"\n"));
+    fs::write(dir.join("mod.wasm"), bytes).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!("[package]\nname = \"mod-{id}\"\nversion = \"1.0.0\"\n"),
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/lib.rs"), "").unwrap();
+}
+
+#[test]
+fn a_code_mod_is_ready_only_when_the_wasm_runtime_file_is_beside_the_exe() {
+    let game = tempfile::tempdir().unwrap();
+    let exe = tempfile::tempdir().unwrap();
+    wasm_mod(game.path(), "jade");
+    let built = exe.path().join(NATIVE_DIR);
+    let c = check_with(game.path(), Some(&built)).remove(0);
+    assert_eq!(c.kind, Kind::Wasm);
+    assert!(!c.can_turn_on());
+    assert_eq!(
+        c.status,
+        Status::Blocked("This build can't run code mods (a runtime file is missing).".to_owned())
+    );
+
+    fs::write(exe.path().join(WASM_STD), b"\0asm\x01\0\0\0").unwrap();
+    let c = check_with(game.path(), Some(&built)).remove(0);
+    assert_eq!((c.kind, c.status.clone()), (Kind::Wasm, Status::Ready));
+    assert!(c.can_turn_on());
 }

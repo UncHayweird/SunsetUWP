@@ -203,6 +203,25 @@ jobs:
       - name: Rebuild only what changed
         run: python xbox/tools/ci_mtimes.py horizon/target/built-from.txt "$(rustc --print sysroot)/lib/rustlib/src"
 
+      # The wasm standard library member, horizon-wasm-std.wasm, which goes beside the exe:
+      # without it the game refuses every code (wasm) mod. Built as Horizon's own release
+      # workflow does (game-build.yml), with the same toolchain, before "Choose native mods"
+      # can change horizon/ or its lock file. cargo-horizon-mod is a host tool (a few minutes
+      # the first time, then from horizon/target in the cache); the std build itself is
+      # small and lands in horizon/target/horizon-mod, also in the cache.
+      - name: Build the wasm standard library
+        working-directory: horizon
+        run: |
+          rustup target add wasm32-unknown-unknown --toolchain $env:RUST_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'wasm-std'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          cargo run --locked -p cargo-horizon-mod -- wasm-std "$out/horizon-wasm-std.wasm"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$out/horizon-wasm-std.wasm")) { throw "horizon-wasm-std.wasm wasn't made" }
+          "WASM_STD=$out/horizon-wasm-std.wasm" >> $env:GITHUB_ENV
+          "wasm std: $((Get-Item "$out/horizon-wasm-std.wasm").Length) bytes" | Write-Host
+
       # Fetches and checks the named native mods from Horizon's registry and lists them in
       # xbox/native-mods (xbox/native-gen). Mods that edit the game's code have their edits
       # applied to horizon/ here (with horizon-mixins, built from its pinned commit). Then a
@@ -329,6 +348,8 @@ jobs:
         run: |
           if (-not (Test-Path dxc/dxc-dist/dxcompiler.dll)) { throw "dxcompiler.dll is missing from the dxc job's artifact" }
           $extra = @((Get-ChildItem -File dxc/dxc-dist).FullName)
+          if (-not ($env:WASM_STD -and (Test-Path $env:WASM_STD))) { throw "horizon-wasm-std.wasm is missing" }
+          $extra += $env:WASM_STD
           if (Test-Path xbox/native-mods/package/horizon-native-mods/*) { $extra += (Resolve-Path xbox/native-mods/package/horizon-native-mods).Path }
           # The licences, in the package and beside it: Horizon's and this project's
           # (LGPL-3.0-or-later, with the GPL text it needs beside it), Horizon's notices, the
@@ -372,6 +393,11 @@ jobs:
           }
           $extra += $lic
           ./xbox/tools/package.ps1 -Exe "horizon/target/$env:TARGET/fast/horizon-client.exe" -Manifest AppxManifest.game.xml -ExeName horizon-client.exe -Name HorizonPort -Version "0.2.${{ github.run_number }}.0" -OutDir dist -Extra $extra
+          # Code mods need the std member beside the exe in the package itself.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $appx = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path "dist/HorizonPort_0.2.${{ github.run_number }}.0_x64.appx").Path)
+          try { $std = $appx.Entries | Where-Object FullName -eq 'horizon-wasm-std.wasm' } finally { $appx.Dispose() }
+          if (-not $std) { throw "horizon-wasm-std.wasm is missing from the package" }
           Copy-Item -Recurse $lic dist/licenses
           Copy-Item dxc/dxc-check/import-check.txt dist/build-info/dxc-import-check.txt -ErrorAction SilentlyContinue
 

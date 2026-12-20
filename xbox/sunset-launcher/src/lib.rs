@@ -40,6 +40,8 @@ use std::{
 
 /// The Horizon commit Sunset is built from (`horizon/` in the port repository).
 pub const HORIZON_BASE: &str = "0d80655";
+/// The wasm standard library member, beside the exe. The game refuses every code mod without it.
+pub const WASM_STD: &str = "horizon-wasm-std.wasm";
 
 /// What a package holds, which decides whether the console can run it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,13 +123,16 @@ pub fn check(game_dir: &Path) -> Vec<ModCheck> {
     check_with(game_dir, built_dir.as_deref().ok())
 }
 
-/// [`check`] with the built-in mods' folder given (`None`: no built-in mods).
+/// [`check`] with the built-in mods' folder given (`None`: no built-in mods). That folder is
+/// beside the exe, so [`WASM_STD`] is looked for beside it: code mods are ready only with it.
 pub fn check_with(game_dir: &Path, built_dir: Option<&Path>) -> Vec<ModCheck> {
     let list = ModList::load(game_dir);
     let built = built_dir.map(|dir| built_in(dir, &list)).unwrap_or_default();
+    let wasm_std = built_dir.is_some_and(|dir| dir.with_file_name(WASM_STD).is_file());
     let mut paths = find(&game_dir.join(DIR));
     paths.extend(find(&game_dir.join(NATIVE_DIR)));
-    let mut checks: Vec<ModCheck> = paths.into_iter().map(|path| check_one(&list, path)).collect();
+    let mut checks: Vec<ModCheck> =
+        paths.into_iter().map(|path| check_one(&list, path, wasm_std)).collect();
     for c in checks.iter_mut().filter(|c| built.iter().any(|b| b.id == c.id)) {
         c.status =
             Status::Blocked("Built into this build already: this copy isn't used.".to_owned());
@@ -233,21 +238,27 @@ fn built_in(dir: &Path, list: &ModList) -> Vec<ModCheck> {
         .collect()
 }
 
-fn check_one(list: &ModList, path: PathBuf) -> ModCheck {
+fn check_one(list: &ModList, path: PathBuf, wasm_std: bool) -> ModCheck {
     let file_id = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     match Package::read(&path) {
         Ok(package) => {
             let m = &package.manifest;
-            let (kind, status) = if let Some(native) = &m.native {
+            let (kind, status) = if m.native.is_some() {
                 (
                     Kind::Native,
-                    Status::Blocked(format!(
-                        "Native mod, compiled for Horizon {}. The console can't compile it: it has to be built into Sunset (Horizon {HORIZON_BASE}).",
-                        short(&native.horizon)
-                    )),
+                    Status::Blocked(
+                        "Native mod. The console can't compile it: it has to be built into Sunset. Use INSTALL in BROWSE > NATIVE to ask for a build with it.".to_owned(),
+                    ),
                 )
             } else if m.wasm.is_some() {
-                (Kind::Wasm, Status::Ready)
+                let status = if wasm_std {
+                    Status::Ready
+                } else {
+                    Status::Blocked(
+                        "This build can't run code mods (a runtime file is missing).".to_owned(),
+                    )
+                };
+                (Kind::Wasm, status)
             } else {
                 (Kind::Content, Status::Ready)
             };
@@ -275,17 +286,13 @@ fn check_one(list: &ModList, path: PathBuf) -> ModCheck {
     }
 }
 
-/// A read error in words for the player: the API line says which Horizon the mod was made for.
+/// A read error in words for the player: the API line says which version the mod was made for.
 fn explain(why: &str) -> String {
     if why.starts_with("unsupported content API") {
-        format!("Made for a different Horizon version ({why}).")
+        format!("Made for a different game version ({why}).")
     } else {
         format!("Can't be read: {why}")
     }
-}
-
-fn short(revision: &str) -> &str {
-    revision.get(..7).unwrap_or(revision)
 }
 
 /// Why the game would refuse the mods switched on now, at its next start; none when they load.
@@ -328,9 +335,7 @@ pub fn needed_jars(checks: &[ModCheck], store: &Path) -> Vec<jars::Needed> {
         .collect();
     jars::missing(
         store,
-        packages
-            .iter()
-            .map(|(name, p, built_in)| (name.as_str(), &p.manifest, *built_in)),
+        packages.iter().map(|(name, p, built_in)| (name.as_str(), &p.manifest, *built_in)),
     )
 }
 

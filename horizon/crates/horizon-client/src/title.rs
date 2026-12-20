@@ -1980,6 +1980,8 @@ impl Title {
             Hit::FreshStart => launcher.fresh_start(),
             Hit::RequestBuild(i) => launcher.request_build(i),
             Hit::CloseRequest => launcher.close_request(),
+            Hit::ConfirmInstall => launcher.confirm_install(),
+            Hit::CancelInstall => launcher.cancel_install(),
             Hit::AcceptOffer => launcher.accept_offer(),
             Hit::DeclineOffer => launcher.decline_offer(),
         }

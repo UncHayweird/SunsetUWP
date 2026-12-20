@@ -2,8 +2,9 @@
 
 The console can't compile Rust, and a UWP app can't load a mod library. So Sunset builds the
 native mods you choose **into the app** when GitHub builds it. Each new list needs a new build
-and a new install. Content mods, resource packs and shader packs don't need any of this: the
-launcher's BROWSE tab installs them on the console.
+and a new install. Content mods, code (WebAssembly) mods, resource packs and shader packs don't
+need any of this: the launcher's BROWSE tab installs them on the console (code mods from its
+MODS sub-tab, after a question). Native mods have their own **NATIVE** sub-tab in BROWSE.
 
 ## From your phone
 
@@ -24,7 +25,7 @@ launcher's BROWSE tab installs them on the console.
 To keep the same mods in every build, put their ids in `xbox/native-mods.txt` (one per line,
 `#` starts a comment) instead of typing them each time. A run's typed ids add to the file's.
 
-The quicker way, for the owner: press **INSTALL** on a native mod in the launcher's BROWSE tab
+The quicker way, for the owner: press **INSTALL** on a native mod in BROWSE's **NATIVE** tab
 and scan the QR code ([MOD-INSTALL.md](MOD-INSTALL.md)). That request starts a build with the
 mods in `xbox/mod-builds.txt` plus the new one, and adds the new one to that file once it
 compiled in. `xbox/mod-builds.txt` is only that list: builds don't read it (they read

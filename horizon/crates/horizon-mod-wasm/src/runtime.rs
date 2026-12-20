@@ -3,6 +3,9 @@
 //! prepared release poison it, since the guest may still own retained state.
 //! The preallocated call path adds an Arc increment/decrement per call, without
 //! allocating on success. Diagnostic keys are built and checked only on refusal.
+#[cfg(test)]
+#[path = "engine_kind_tests.rs"]
+mod engine_kind_tests;
 #[cfg(all(test, feature = "test-copy-probe"))]
 #[path = "equip_scope_tests.rs"]
 mod equip_scope_tests;
@@ -176,18 +179,115 @@ pub(crate) fn test_engine() -> Engine {
     Engine::new(without_threads(&mut wasmtime::Config::new())).unwrap()
 }
 
+/// How mod code runs: compiled to native machine code, or as Pulley bytecode in Wasmtime's
+/// interpreter. Only Xbox (UWP) builds use Pulley; every other build runs native code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EngineKind {
+    Native,
+    Pulley,
+}
+
+/// The `horizon-mods.txt` line `wasm.engine:native` opts a UWP instance into native code.
+pub(crate) const ENGINE_KEY: &str = "wasm.engine";
+/// `SUNSET_WASM_ENGINE=native` does the same for the whole process. Nothing sets it yet.
+#[cfg_attr(not(target_vendor = "uwp"), allow(dead_code))]
+pub(crate) const ENGINE_ENV: &str = "SUNSET_WASM_ENGINE";
+
+#[cfg(target_vendor = "uwp")]
+static ENGINE_KIND: std::sync::OnceLock<EngineKind> = std::sync::OnceLock::new();
+
+/// UWP's choice from the instance's mod settings text and the environment: Pulley unless
+/// either says `native`. The last `wasm.engine` line wins, as for other keys.
+#[cfg_attr(not(target_vendor = "uwp"), allow(dead_code))]
+pub(crate) fn uwp_engine_kind(mod_settings: Option<&str>, env: Option<&str>) -> EngineKind {
+    let from_file = mod_settings.and_then(|text| {
+        text.lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(key, _)| key.trim() == ENGINE_KEY)
+            .map(|(_, value)| value.trim())
+            .next_back()
+    });
+    if env.map(str::trim) == Some("native") || from_file == Some("native") {
+        EngineKind::Native
+    } else {
+        EngineKind::Pulley
+    }
+}
+
+/// Fixes this process's engine kind from `game_dir`'s mod settings, before any mod engine is
+/// made, and logs it. Later calls return the first choice.
+pub(crate) fn choose_engine(game_dir: &std::path::Path) -> EngineKind {
+    #[cfg(target_vendor = "uwp")]
+    let kind = *ENGINE_KIND.get_or_init(|| {
+        let text = std::fs::read_to_string(game_dir.join(horizon_mod_package::mod_list::FILE)).ok();
+        let env = std::env::var(ENGINE_ENV).ok();
+        uwp_engine_kind(text.as_deref(), env.as_deref())
+    });
+    #[cfg(not(target_vendor = "uwp"))]
+    let kind = {
+        let _ = game_dir;
+        engine_kind()
+    };
+    match kind {
+        EngineKind::Pulley => log::info!(
+            "wasm engine: pulley64 interpreter, signals off, stack {} MiB per mod group",
+            horizon_guest_stack::GUEST_STACK_BYTES >> 20
+        ),
+        EngineKind::Native => log::info!(
+            "wasm engine: native code, stack {} MiB",
+            horizon_guest_stack::GUEST_STACK_BYTES >> 20
+        ),
+    }
+    kind
+}
+
+/// The engine kind mods run on in this process. On UWP it is Pulley until
+/// [`choose_engine`] reads an opt-in.
+pub(crate) fn engine_kind() -> EngineKind {
+    #[cfg(target_vendor = "uwp")]
+    {
+        ENGINE_KIND.get().copied().unwrap_or(EngineKind::Pulley)
+    }
+    #[cfg(not(target_vendor = "uwp"))]
+    {
+        EngineKind::Native
+    }
+}
+
 /// The settings of the engine mods run on, without its epoch ticker.
 pub(crate) fn engine_config() -> wasmtime::Config {
     let mut config = wasmtime::Config::new();
     without_threads(&mut config);
     config.epoch_interruption(ENGINE_CONFIG.1);
+    // The guest stack stays 128 MiB on every target. The same constant sizes the game's
+    // threads, the command recursion limit and the cache key, so changing it only here
+    // would make them disagree. Pulley allocates this stack once per store (one store per
+    // mod group), not per call.
     config.max_wasm_stack(horizon_guest_stack::GUEST_STACK_BYTES);
     // Wasmtime validates this bound even for synchronous engines. No async
     // support or fiber execution is enabled by setting its size.
     config.async_stack_size(
         horizon_guest_stack::GUEST_STACK_BYTES + horizon_guest_stack::HOST_HEADROOM,
     );
+    // Xbox: Pulley needs no executable pages and no vectored exception handler, the two
+    // parts of native wasm that have not run inside the console's app container.
+    // Wasmtime's Pulley tunables already turn signals and guard pages off; they are set
+    // here too so the choice reads plainly.
+    #[cfg(target_vendor = "uwp")]
+    if engine_kind() == EngineKind::Pulley {
+        use_pulley(&mut config);
+    }
     config
+}
+
+/// Switches `config` to Pulley bytecode: no executable memory, no signal handlers.
+#[cfg_attr(not(target_vendor = "uwp"), allow(dead_code))]
+pub(crate) fn use_pulley(config: &mut wasmtime::Config) {
+    config
+        .target("pulley64")
+        .expect("wasmtime is built with the pulley feature");
+    config.signals_based_traps(false);
+    config.memory_guard_size(0);
 }
 
 pub(crate) fn engine() -> wasmtime::Result<Engine> {
@@ -956,7 +1056,10 @@ impl WasmMod {
             })
             .collect();
         let limits = Limits::new(group.join("+").into(), memory_mib);
-        let mut store = Store::new(engine, State::new(limits));
+        // Pulley allocates the group's whole guest stack here: refuse the group if that
+        // allocation fails, rather than panic in `Store::new`.
+        let mut store = Store::try_new(engine, State::new(limits))
+            .map_err(|e| Refusal::Runtime(format!("store: {e:#}")))?;
         store.limiter(|state| &mut state.limits);
         store.set_epoch_deadline(horizon_mod_runtime::MAX_GUEST_CALL_BUDGET_MILLIS);
         let mut armed = false;

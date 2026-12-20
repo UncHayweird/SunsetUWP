@@ -12,6 +12,8 @@ use std::{
 pub const FILE: &str = "horizon-mods.txt";
 /// The `horizon-mods.txt` key of [`ModList::wasm_memory_cap_mib`].
 const WASM_MEMORY_CAP: &str = "wasm.memory_cap_mib";
+/// The `horizon-mods.txt` key of [`ModList::wasm_engine`].
+const WASM_ENGINE: &str = "wasm.engine";
 /// The folder holding `.hmod` files, beside `options.txt`.
 pub const DIR: &str = "horizon-mods";
 /// Where the launcher installs native mods (`<id>.hmod`), beside [`DIR`]. They run only in a
@@ -34,6 +36,9 @@ pub struct ModList {
     /// (`wasm.memory_cap_mib:<1 to 4096>`); unset, wasm32's whole 4 GiB. A group whose mods
     /// declare more (`wasm_memory_mib`) is refused at load, naming both numbers.
     pub wasm_memory_cap_mib: Option<u32>,
+    /// The `wasm.engine:<value>` line, kept as written so a save doesn't drop it. The wasm
+    /// runtime reads it from the file (Xbox builds: `native` picks native code over Pulley).
+    pub wasm_engine: Option<String>,
     /// What the Mods page shows, filled by the game from the mods it found.
     pub installed: Vec<Installed>,
     /// What the Mods screen's panel shows of each installed mod, by id.
@@ -372,11 +377,18 @@ impl ModList {
             .filter(|(k, _)| k.trim() == WASM_MEMORY_CAP)
             .filter_map(|(_, v)| v.trim().parse().ok())
             .rfind(|mib| (1..=crate::manifest::MAX_WASM_MEMORY_MIB).contains(mib));
+        let wasm_engine = text
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .filter(|(k, _)| k.trim() == WASM_ENGINE)
+            .map(|(_, v)| v.trim().to_owned())
+            .next_back();
         Self {
             enabled,
             disabled,
             keys,
             wasm_memory_cap_mib,
+            wasm_engine,
             installed: Vec::new(),
             info: BTreeMap::new(),
         }
@@ -391,7 +403,11 @@ impl ModList {
         let cap = self
             .wasm_memory_cap_mib
             .map(|mib| format!("{WASM_MEMORY_CAP}:{mib}\n"));
-        on.chain(off).chain(keys).chain(cap).collect()
+        let engine = self
+            .wasm_engine
+            .as_ref()
+            .map(|engine| format!("{WASM_ENGINE}:{engine}\n"));
+        on.chain(off).chain(keys).chain(cap).chain(engine).collect()
     }
     /// The cap on each wasm group's memory this instance allows, in MiB.
     pub fn wasm_memory_cap(&self) -> u32 {
@@ -431,6 +447,7 @@ impl ModList {
             && self.disabled.is_empty()
             && self.keys.is_empty()
             && self.wasm_memory_cap_mib.is_none()
+            && self.wasm_engine.is_none()
             && !path.exists()
         {
             return;
@@ -512,6 +529,15 @@ mod tests {
         };
         only_cap.save(dir.path());
         assert_eq!(ModList::load(dir.path()).wasm_memory_cap(), 64);
+    }
+
+    #[test]
+    fn a_save_keeps_the_wasm_engine_line() {
+        let mut list = ModList::parse("mod.a:true\nwasm.engine:native\n");
+        list.enabled.insert("b".into());
+        let saved = ModList::parse(&list.serialize());
+        assert_eq!(saved.wasm_engine.as_deref(), Some("native"));
+        assert!(saved.enabled.contains("a") && saved.enabled.contains("b"));
     }
 
     #[test]

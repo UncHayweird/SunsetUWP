@@ -66,6 +66,9 @@ impl Jobs {
         let (send, receive) = channel();
         self.running = Some(receive);
         spawn("mod-browser-install", move || {
+            // Sunset (Xbox port): no code mods from here. This screen has no question to ask
+            // first, so a code mod is refused with a line that points to BROWSE on the start
+            // page, which asks.
             let (done, index) =
                 mod_registry::install_current(index, &home, &id, &mod_registry::download);
             let listings = index
@@ -292,6 +295,7 @@ mod tests {
                 id: "ruby".into(),
                 version: "1.0".into(),
                 verified: false,
+                code: false,
             }),
             None,
             Vec::new(),

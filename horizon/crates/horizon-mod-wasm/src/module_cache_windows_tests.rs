@@ -82,7 +82,7 @@ fn descriptor_ignores_unused_acl_storage() {
             0
         );
         assert!(usize::from((*acl).AclSize) > size_of::<ACL>());
-        check_descriptor(user.sid(), acl, user.sid()).unwrap();
+        check_descriptor(user.sid(), acl, user.sid(), user.package_sid()).unwrap();
     }
 }
 

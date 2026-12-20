@@ -28,7 +28,12 @@ pub(crate) enum Source {
 type ChildCommand = fn(&Path, &str) -> std::process::Command;
 type ChildCompile = Option<(ChildCommand, std::time::Duration)>;
 
+#[cfg(not(target_vendor = "uwp"))]
 pub(crate) const CACHE_DIR: &str = ".horizon-cache/wasm";
+/// Xbox builds before the app container's package SID was in the cache's DACL left a `wasm`
+/// folder the game can't open, so the console starts a new one.
+#[cfg(target_vendor = "uwp")]
+pub(crate) const CACHE_DIR: &str = ".horizon-cache/wasm-uwp";
 
 pub(crate) struct ModuleCache {
     pub(super) root: PathBuf,
@@ -118,8 +123,9 @@ impl ModuleCache {
                 Err(why) => log::debug!("wasm cache cleanup skipped: {why}"),
             }
         }
-        if let Some(why) = &disabled {
-            log::warn!("wasm module cache disabled: {why}");
+        match &disabled {
+            Some(why) => log::warn!("wasm module cache disabled: {why}"),
+            None => log::info!("wasm module cache ready: {}", root.display()),
         }
         Self {
             root,
@@ -274,12 +280,25 @@ impl ModuleCache {
         match entry {
             Ok(file) => {
                 // SAFETY: the opened regular file has one link and grants write access
-                // only to trusted principals (the user and, on Windows, SYSTEM and
-                // Administrators). Windows anchors opens to the audited folder and
-                // excludes concurrent writers. This is the handle we checked. Cache
-                // writers publish new files by rename, preserving live mappings.
-                // Wasmtime checks format and engine compatibility.
-                match unsafe { Module::deserialize_open_file(engine, file) } {
+                // only to trusted principals (the user and, on Windows, SYSTEM,
+                // Administrators and the game's own app container package). Windows
+                // anchors opens to the audited folder and excludes concurrent writers.
+                // This is the handle we checked. Cache writers publish new files by
+                // rename, preserving live mappings. Wasmtime checks format and engine
+                // compatibility.
+                #[cfg(not(target_vendor = "uwp"))]
+                let loaded = unsafe { Module::deserialize_open_file(engine, file) };
+                // Xbox: read the checked handle into memory instead of mapping the file.
+                // A file mapping asks for executable copy-on-write views, which the app
+                // container has never been shown to allow; Pulley bytecode needs no
+                // executable pages, and native code is copied and protected the same way
+                // as a fresh compile.
+                // SAFETY: as above; the bytes come from the checked handle.
+                #[cfg(target_vendor = "uwp")]
+                let loaded = read_all(file)
+                    .map_err(wasmtime::Error::from)
+                    .and_then(|bytes| unsafe { Module::deserialize(engine, bytes) });
+                match loaded {
                     Ok(module) => return Some(module),
                     Err(why) => self.warn_once(path, &why),
                 }
@@ -350,6 +369,14 @@ impl ModuleCache {
         }
         result
     }
+}
+
+#[cfg(target_vendor = "uwp")]
+fn read_all(mut file: std::fs::File) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn temporary_name() -> String {

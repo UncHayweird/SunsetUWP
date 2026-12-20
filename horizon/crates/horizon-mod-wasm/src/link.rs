@@ -622,12 +622,22 @@ impl Layout {
             });
         }
         let info = info.ok_or_else(|| malformed("dylink.0 has no memory info".into()))?;
+        let started = std::time::Instant::now();
         let module = match cache {
             Some(cache) => cache
                 .load_or_compile(engine, member.module)
-                .map(|(module, _)| module),
-            None => Module::new(engine, member.module),
+                .map(|(module, source)| (module, source_name(&source))),
+            None => Module::new(engine, member.module).map(|module| (module, "compiled, no cache")),
         }
+        .map(|(module, source)| {
+            log::info!(
+                "wasm compile {}: {} ms, {:.1} MB ({source})",
+                member.name,
+                started.elapsed().as_millis(),
+                member.module.len() as f64 / (1024.0 * 1024.0)
+            );
+            module
+        })
         .map_err(|error| LinkError::compile(member.name, error))?;
         let got_funcs = module
             .imports()
@@ -641,5 +651,12 @@ impl Layout {
             memory_base: 0,
             table_base: 0,
         })
+    }
+}
+
+fn source_name(source: &crate::module_cache::Source) -> &'static str {
+    match source {
+        crate::module_cache::Source::Compiled => "compiled",
+        crate::module_cache::Source::Cached => "cached",
     }
 }

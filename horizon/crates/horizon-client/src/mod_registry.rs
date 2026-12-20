@@ -162,6 +162,86 @@ pub struct Done {
     /// Checked against the author's key, or unsigned (the SHA-256 still pins
     /// the reviewed file).
     pub verified: bool,
+    /// Sunset (Xbox port): the package has a `[wasm]` section, a code mod that
+    /// runs in the game's sandbox.
+    pub code: bool,
+}
+
+/// Sunset (Xbox port): a registry file downloaded and checked, not installed
+/// yet ([`check_download`]), so the player can be asked about a code mod first.
+#[derive(Clone, Debug)]
+pub struct Checked {
+    pub id: String,
+    /// Where the index has the file: an install serves `bytes` only for it.
+    pub url: String,
+    pub bytes: Arc<Vec<u8>>,
+    pub verified: bool,
+    pub code: bool,
+}
+
+/// Sunset (Xbox port): why a native mod isn't installed from the list.
+fn native_refusal(name: &str) -> String {
+    format!("{name} is a native mod. Native mods have to be built into Sunset: use the NATIVE tab.")
+}
+
+/// Sunset (Xbox port): why a code mod isn't installed where nobody was asked.
+fn code_refusal(name: &str) -> String {
+    format!(
+        "{name} runs code: code mods install from BROWSE on the start page, which asks you first."
+    )
+}
+
+/// Sunset (Xbox port): whether `horizon-mods/<id>.hmod` in `home` holds a
+/// `mod.wasm`. Reads only the archive's file list, not the module.
+pub fn installed_code(home: &Path, id: &str) -> bool {
+    let path = home.join(crate::mod_list::DIR).join(format!("{id}.hmod"));
+    fs::File::open(path)
+        .ok()
+        .and_then(|file| zip::ZipArchive::new(file).ok())
+        .is_some_and(|zip| {
+            zip.index_for_name(horizon_mod_package::manifest::WASM)
+                .is_some()
+        })
+}
+
+/// Sunset (Xbox port): downloads the newest installable version of `id` and
+/// checks it as [`install`] does (size, SHA-256, signature, the package and its
+/// `mod.wasm`, whose imports may only be the game's own), without installing
+/// it. Native packages are refused.
+pub fn check_download(
+    index: &Index,
+    home: &Path,
+    id: &str,
+    get: &dyn Fn(&str, u64) -> Result<Vec<u8>, String>,
+) -> Result<Checked, String> {
+    let p = index
+        .project(id)
+        .ok_or_else(|| format!("{id} isn't in the mod registry"))?;
+    let v = installable(index, p)
+        .ok_or_else(|| format!("{} has no version this game can install", p.name))?;
+    let bytes = get(&v.file.url, v.file.size)?;
+    let staging = home.join(DOWNLOADS);
+    fs::create_dir_all(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+    let download = staging.join(format!("{id}.check.part"));
+    fs::write(&download, &bytes).map_err(|e| format!("{}: {e}", download.display()))?;
+    let checked = || -> Result<_, String> {
+        let trust = index::check_file(index, p, v, &download)?;
+        let package = horizon_mod_package::Package::read(&download)?;
+        if package.manifest.native.is_some() {
+            return Err(native_refusal(&p.name));
+        }
+        Ok((trust, package.manifest.wasm.is_some()))
+    };
+    let result = checked();
+    let _ = fs::remove_file(&download);
+    let (trust, code) = result?;
+    Ok(Checked {
+        id: id.to_owned(),
+        url: v.file.url.clone(),
+        bytes: Arc::new(bytes),
+        verified: trust == Trust::Verified,
+        code,
+    })
 }
 
 /// [`install`] by the index the launcher verified for `home` as it is now,
@@ -173,6 +253,18 @@ pub fn install_current(
     home: &Path,
     id: &str,
     get: &dyn Fn(&str, u64) -> Result<Vec<u8>, String>,
+) -> (Result<Done, String>, Option<Arc<Index>>) {
+    install_current_with(index, home, id, get, false)
+}
+
+/// Sunset (Xbox port): [`install_current`], with code (wasm) mods allowed when
+/// `allow_code`: the caller asked the player first.
+pub fn install_current_with(
+    index: Arc<Index>,
+    home: &Path,
+    id: &str,
+    get: &dyn Fn(&str, u64) -> Result<Vec<u8>, String>,
+    allow_code: bool,
 ) -> (Result<Done, String>, Option<Arc<Index>>) {
     let _lock = match horizon_mod_package::install_lock::lock_home(home) {
         Ok(lock) => lock,
@@ -188,7 +280,7 @@ pub fn install_current(
             Err(e) => return (Err(e), None),
         },
     };
-    (install(&index, home, id, get), Some(index))
+    (install_with(&index, home, id, get, allow_code), Some(index))
 }
 
 /// Installs the newest installable version of the registry's content mod `id`
@@ -202,9 +294,21 @@ pub fn install(
     id: &str,
     get: &dyn Fn(&str, u64) -> Result<Vec<u8>, String>,
 ) -> Result<Done, String> {
+    install_with(index, home, id, get, false)
+}
+
+/// Sunset (Xbox port): [`install`], with code (wasm) mods allowed when
+/// `allow_code`. Native mods are always refused: they are built into the game.
+pub fn install_with(
+    index: &Index,
+    home: &Path,
+    id: &str,
+    get: &dyn Fn(&str, u64) -> Result<Vec<u8>, String>,
+    allow_code: bool,
+) -> Result<Done, String> {
     let p = index
         .project(id)
-        .ok_or_else(|| format!("{id} isn't in Horizon's registry"))?;
+        .ok_or_else(|| format!("{id} isn't in the mod registry"))?;
     let v = installable(index, p)
         .ok_or_else(|| format!("{} has no version this game can install", p.name))?;
     let relative = format!("{}/{id}.hmod", crate::mod_list::DIR);
@@ -215,20 +319,34 @@ pub fn install(
     let mut list = Installed::load(home)?;
     let ours = list.position(id);
     let old_file = ours.and_then(|i| list.entries[i]["file"].as_str().map(str::to_owned));
-    // A missing file does not relinquish the launcher's native pin or change its kind.
-    if (ours.is_some() && old_file.as_deref() != Some(relative.as_str()))
-        || home
-            .join(crate::mod_list::NATIVE_DIR)
-            .join(format!("{id}.hmod"))
-            .exists()
+    // A native copy of the mod: built into Sunset, not replaced from here.
+    if home
+        .join(crate::mod_list::NATIVE_DIR)
+        .join(format!("{id}.hmod"))
+        .exists()
     {
-        return Err("code mods are installed and updated in the launcher".into());
+        return Err(format!(
+            "{} is built into Sunset as a native mod. It can't be installed again here.",
+            p.name
+        ));
     }
+    // A missing file does not relinquish the launcher's native pin or change its kind.
+    if ours.is_some() && old_file.as_deref() != Some(relative.as_str()) {
+        return Err(format!(
+            "{} is already installed from another file, by a launcher. Remove that copy first.",
+            p.name
+        ));
+    }
+    let mut installed_code = false;
     if target.exists() && old_file.as_deref() == Some(relative.as_str()) {
         let package = horizon_mod_package::Package::read(&target)?;
-        if package.manifest.native.is_some() || package.manifest.wasm.is_some() {
-            return Err("code mods are installed and updated in the launcher".into());
+        if package.manifest.native.is_some() {
+            return Err(native_refusal(&p.name));
         }
+        if package.manifest.wasm.is_some() && !allow_code {
+            return Err(code_refusal(&p.name));
+        }
+        installed_code = package.manifest.wasm.is_some();
     }
     if let Some(i) = ours
         && list.entries[i]["version"].as_str() == Some(v.version.as_str())
@@ -238,6 +356,7 @@ pub fn install(
             id: id.to_owned(),
             version: v.version.clone(),
             verified: list.entries[i]["verdict"].as_str() == Some("Verified"),
+            code: installed_code,
         });
     }
     // Never over a mod the player put there themselves.
@@ -258,13 +377,19 @@ pub fn install(
     fs::write(&download, &bytes).map_err(|e| format!("{}: {e}", download.display()))?;
     let checked = || -> Result<_, String> {
         let trust = index::check_file(index, p, v, &download)?;
+        // Also checks a `mod.wasm` against `[wasm]`: a valid module whose imports are only
+        // the game's own (`env`, `horizon`, the linker's `GOT.*`), so no files, no network.
         let package = horizon_mod_package::Package::read(&download)?;
-        if package.manifest.native.is_some() || package.manifest.wasm.is_some() {
-            return Err("code mods are installed and updated in the launcher".into());
+        if package.manifest.native.is_some() {
+            return Err(native_refusal(&p.name));
         }
-        Ok(trust)
+        let code = package.manifest.wasm.is_some();
+        if code && !allow_code {
+            return Err(code_refusal(&p.name));
+        }
+        Ok((trust, code))
     };
-    let trust = checked().inspect_err(|_| {
+    let (trust, code) = checked().inspect_err(|_| {
         let _ = fs::remove_file(&download);
     })?;
     if let Some(dir) = target.parent() {
@@ -287,10 +412,17 @@ pub fn install(
         "verdict": if verified { "Verified" } else { "Unsigned" },
     }));
     list.save(home)?;
+    log::info!(
+        "mod registry: installed {id} {} kind={} verdict={}",
+        v.version,
+        if code { "code" } else { "content" },
+        if verified { "Verified" } else { "Unsigned" }
+    );
     Ok(Done {
         id: id.to_owned(),
         version: v.version.clone(),
         verified,
+        code,
     })
 }
 

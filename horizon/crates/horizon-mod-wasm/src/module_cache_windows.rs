@@ -55,7 +55,13 @@ impl Drop for Local {
     }
 }
 
-struct ProcessUser(Vec<usize>);
+/// The process token's user and, in an app container (the Xbox UWP game), its package SID.
+/// The package SID needs its own ACE: an app container can open only what its package, or
+/// ALL APPLICATION PACKAGES, is granted, whatever the user's access.
+struct ProcessUser {
+    user: Vec<usize>,
+    package: Option<Vec<usize>>,
+}
 
 impl ProcessUser {
     fn get() -> io::Result<Self> {
@@ -66,56 +72,100 @@ impl ProcessUser {
         }
         // SAFETY: OpenProcessToken returned a new owned handle.
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
-        let mut size = 0;
-        // SAFETY: a null buffer with length zero queries the required size.
-        let result = unsafe {
-            GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut size)
-        };
-        let error = io::Error::last_os_error();
-        if result == 0 && error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
-            return Err(error);
-        }
-        if (size as usize) < size_of::<TOKEN_USER>() {
-            return Err(io::Error::other("invalid process token user size"));
-        }
-        let mut storage = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
-        // SAFETY: the aligned buffer covers size bytes and the token remains open.
-        if unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                storage.as_mut_ptr().cast(),
-                size,
-                &mut size,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self(storage))
+        let user = token_information(&token, TokenUser, size_of::<TOKEN_USER>()).map_err(
+            |why| match why.kind() {
+                io::ErrorKind::InvalidData => io::Error::other("invalid process token user size"),
+                _ => why,
+            },
+        )?;
+        // Outside an app container the query succeeds with a NULL SID. A failure is treated
+        // the same way: the DACL then stays as it was before package SIDs were added.
+        let package = token_information(
+            &token,
+            TokenAppContainerSid,
+            size_of::<TOKEN_APPCONTAINER_INFORMATION>(),
+        )
+        .ok()
+        .filter(|storage| {
+            // SAFETY: GetTokenInformation initialized an aligned TOKEN_APPCONTAINER_INFORMATION.
+            let sid = unsafe {
+                (*storage.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer
+            };
+            // SAFETY: a non-NULL SID points into storage, which Win32 filled.
+            !sid.is_null() && unsafe { IsValidSid(sid) } != 0
+        });
+        Ok(Self { user, package })
     }
 
     fn sid(&self) -> PSID {
         // SAFETY: GetTokenInformation initialized an aligned TOKEN_USER, including its SID.
-        unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+        unsafe { (*self.user.as_ptr().cast::<TOKEN_USER>()).User.Sid }
+    }
+
+    /// The app container's package SID, or NULL outside an app container.
+    fn package_sid(&self) -> PSID {
+        self.package.as_ref().map_or(null_mut(), |storage| {
+            // SAFETY: get() kept only a TOKEN_APPCONTAINER_INFORMATION with a valid SID.
+            unsafe {
+                (*storage.as_ptr().cast::<TOKEN_APPCONTAINER_INFORMATION>()).TokenAppContainer
+            }
+        })
     }
 
     fn sid_string(&self) -> io::Result<String> {
-        let mut string = null_mut();
-        // SAFETY: the SID is live in self and string is a writable output.
-        if unsafe { ConvertSidToStringSidW(self.sid(), &mut string) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let _owner = Local(string.cast());
-        let mut length = 0;
-        // SAFETY: the returned allocation is NUL-terminated and remains owned above.
-        while unsafe { *string.add(length) } != 0 {
-            length += 1;
-        }
-        // SAFETY: length is within the allocation and excludes the terminator.
-        String::from_utf16(unsafe { std::slice::from_raw_parts(string, length) })
-            .map_err(|_| io::ErrorKind::InvalidData.into())
+        sid_string(self.sid())
     }
+}
+
+/// Reads token information `class` into an aligned buffer of at least `minimum` bytes.
+fn token_information(
+    token: &OwnedHandle,
+    class: TOKEN_INFORMATION_CLASS,
+    minimum: usize,
+) -> io::Result<Vec<usize>> {
+    let mut size = 0;
+    // SAFETY: a null buffer with length zero queries the required size.
+    let result =
+        unsafe { GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &mut size) };
+    let error = io::Error::last_os_error();
+    if result == 0 && error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+        return Err(error);
+    }
+    if (size as usize) < minimum {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut storage = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: the aligned buffer covers size bytes and the token remains open.
+    if unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            storage.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(storage)
+}
+
+fn sid_string(sid: PSID) -> io::Result<String> {
+    let mut string = null_mut();
+    // SAFETY: the caller's SID is live and string is a writable output.
+    if unsafe { ConvertSidToStringSidW(sid, &mut string) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _owner = Local(string.cast());
+    let mut length = 0;
+    // SAFETY: the returned allocation is NUL-terminated and remains owned above.
+    while unsafe { *string.add(length) } != 0 {
+        length += 1;
+    }
+    // SAFETY: length is within the allocation and excludes the terminator.
+    String::from_utf16(unsafe { std::slice::from_raw_parts(string, length) })
+        .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 struct Descriptor {
@@ -161,8 +211,12 @@ impl Descriptor {
     fn private(user: &ProcessUser, directory: bool) -> io::Result<Self> {
         let sid = user.sid_string()?;
         let inherit = if directory { "OICI" } else { "" };
+        let package = match user.package {
+            Some(_) => format!("(A;{inherit};FA;;;{})", sid_string(user.package_sid())?),
+            None => String::new(),
+        };
         Self::from_sddl(&format!(
-            "O:{sid}D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)"
+            "O:{sid}D:P(A;{inherit};FA;;;{sid})(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA){package}"
         ))
     }
 
@@ -192,7 +246,7 @@ impl Descriptor {
 
     fn check(&self, user: &ProcessUser) -> io::Result<()> {
         // SAFETY: both descriptor pointers are null or borrowed from self.storage.
-        unsafe { check_descriptor(self.owner, self.dacl, user.sid()) }
+        unsafe { check_descriptor(self.owner, self.dacl, user.sid(), user.package_sid()) }
     }
 
     fn protected(&self) -> io::Result<bool> {
@@ -240,10 +294,16 @@ fn status_result(status: WIN32_ERROR) -> io::Result<()> {
     }
 }
 
-/// SAFETY: owner and dacl are borrowed from a Win32 descriptor, and user is a live TokenUser SID.
-unsafe fn check_descriptor(owner: PSID, dacl: *const ACL, user: PSID) -> io::Result<()> {
+/// SAFETY: owner and dacl are borrowed from a Win32 descriptor, user is a live TokenUser SID,
+/// and package is NULL or the live app container SID of the same token.
+unsafe fn check_descriptor(
+    owner: PSID,
+    dacl: *const ACL,
+    user: PSID,
+    package: PSID,
+) -> io::Result<()> {
     // SAFETY: callers keep the descriptor and token buffers live.
-    if owner.is_null() || unsafe { IsValidSid(owner) == 0 || !trusted_sid(owner, user) } {
+    if owner.is_null() || unsafe { IsValidSid(owner) == 0 || !trusted_sid(owner, user, package) } {
         return Err(io::Error::other("untrusted Windows owner"));
     }
     if dacl.is_null() {
@@ -319,7 +379,7 @@ unsafe fn check_descriptor(owner: PSID, dacl: *const ACL, user: PSID) -> io::Res
                         .read()
                 };
                 // SAFETY: both SIDs were supplied by Win32 or validated above.
-                if mask & !FOREIGN_ACCESS != 0 && !unsafe { trusted_sid(sid, user) } {
+                if mask & !FOREIGN_ACCESS != 0 && !unsafe { trusted_sid(sid, user, package) } {
                     return Err(io::Error::other("Windows DACL grants unsafe access"));
                 }
             }
@@ -333,11 +393,13 @@ unsafe fn check_descriptor(owner: PSID, dacl: *const ACL, user: PSID) -> io::Res
     Ok(())
 }
 
-/// SAFETY: both pointers are valid SIDs for the duration of the calls.
-unsafe fn trusted_sid(sid: PSID, user: PSID) -> bool {
+/// SAFETY: sid and user are valid SIDs for the duration of the calls; package is NULL or valid.
+/// The app container's own package SID is trusted like the user: only this game runs as it.
+unsafe fn trusted_sid(sid: PSID, user: PSID, package: PSID) -> bool {
     // SAFETY: caller supplies live, valid SIDs.
     unsafe {
         EqualSid(sid, user) != 0
+            || (!package.is_null() && EqualSid(sid, package) != 0)
             || IsWellKnownSid(sid, WinLocalSystemSid) != 0
             || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
     }
